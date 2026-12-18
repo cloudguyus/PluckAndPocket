@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { PLOTS } from './economy'
+import { PLOTS, standBadgeText } from './economy'
 import {
   ANIMALS,
   BOARD,
@@ -12,7 +12,7 @@ import {
   STAND_BODY,
 } from './layout'
 import type { FarmState, SimEvent } from './sim'
-import type { ItemId, PlotId } from './types'
+import { ITEM_IDS, type ItemId, type PlotId } from './types'
 
 const SKY = 0x9fd4f5
 
@@ -52,6 +52,28 @@ interface Mote {
   vx: number
   vz: number
 }
+
+interface StandBadge {
+  sprite: THREE.Sprite
+  canvas: HTMLCanvasElement
+  ctx: CanvasRenderingContext2D
+  tex: THREE.CanvasTexture
+}
+
+/** Goods sit on the road-facing shelf, in front of the awning, then in the open crates. */
+const STAND_SPOTS: readonly { x: number; y: number; z: number }[] = [
+  ...[0, 1, 2].flatMap((layer) =>
+    [0, 1, 2, 3].map((col) => ({
+      x: -0.63 + col * 0.42,
+      y: 0.9 + layer * 0.22,
+      z: -0.82,
+    })),
+  ),
+  { x: -1.12, y: 0.36, z: -0.76 },
+  { x: -1.12, y: 0.58, z: -0.76 },
+  { x: 1.12, y: 0.36, z: -0.76 },
+  { x: 1.12, y: 0.58, z: -0.76 },
+]
 
 const ITEM_MAT: Record<ItemId, THREE.Material> = {
   hay: new THREE.MeshLambertMaterial({ color: 0xf0c14a }),
@@ -95,6 +117,8 @@ export class World {
   private readonly camGoal = new THREE.Vector3()
   private readonly dprCap: number
   private standKey = ''
+  private standLabel = '\0'
+  private readonly standBadge: StandBadge
   private reduced: boolean
   private time = 0
   private cashierHop = 0
@@ -172,6 +196,9 @@ export class World {
     this.buildCoinPool()
     this.buildMotes()
     this.buildStandGoods()
+    const stand = this.scene.children.find((child) => child.name === 'stand')
+    if (!stand) throw new Error('stand')
+    this.standBadge = buildStandBadge(stand)
     this.resize()
   }
 
@@ -320,20 +347,27 @@ export class World {
     const key = `${state.stand.hay},${state.stand.corn},${state.stand.flower},${state.stand.berry},${state.stand.egg},${state.stand.milk}`
     if (key === this.standKey) return
     this.standKey = key
-    const shown: ItemId[] = []
-    const order: ItemId[] = ['milk', 'egg', 'flower', 'berry', 'corn', 'hay']
-    for (const id of order) {
-      const count = Math.min(3, state.stand[id])
-      for (let i = 0; i < count && shown.length < this.standGoods.length; i++) shown.push(id)
-    }
+    const shown = visibleStandGoods(state.stand, this.standGoods.length)
     this.standGoods.forEach((mesh, index) => {
       const item = shown[index]
       mesh.visible = Boolean(item)
       if (!item) return
+      const spot = STAND_SPOTS[index] ?? STAND_SPOTS[0]
       mesh.geometry = ITEM_GEO[item]
       mesh.material = ITEM_MAT[item]
-      mesh.position.set(-0.55 + (index % 6) * 0.22, 0.92, -0.08 + Math.floor(index / 6) * 0.18)
+      const scale = item === 'hay' ? 1.85 : item === 'egg' ? 1.7 : item === 'milk' ? 1.55 : 1.65
+      mesh.scale.setScalar(scale)
+      mesh.position.set(spot.x, spot.y, spot.z)
+      mesh.rotation.set(item === 'corn' ? 0.5 : 0, index * 0.4, 0)
     })
+    const label = standBadgeText(state.stand)
+    if (label === this.standLabel) return
+    this.standLabel = label
+    const badge = this.standBadge
+    badge.sprite.visible = label.length > 0
+    if (!label) return
+    paintStandBadge(badge.ctx, label)
+    badge.tex.needsUpdate = true
   }
 
   private syncAnimals(state: FarmState): void {
@@ -586,7 +620,7 @@ export class World {
   private buildStandGoods(): void {
     const stand = this.scene.children.find((child) => child.name === 'stand')
     if (!stand) return
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < STAND_SPOTS.length; i++) {
       const mesh = new THREE.Mesh(ITEM_GEO.hay, ITEM_MAT.hay)
       mesh.visible = false
       mesh.castShadow = true
@@ -594,6 +628,26 @@ export class World {
       this.standGoods.push(mesh)
     }
   }
+}
+
+const BADGE_W = 640
+const BADGE_H = 128
+
+function buildStandBadge(stand: THREE.Object3D): StandBadge {
+  const canvas = document.createElement('canvas')
+  canvas.width = BADGE_W
+  canvas.height = BADGE_H
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('stand badge canvas')
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
+  sprite.position.set(0, 2.48, -0.35)
+  sprite.scale.set(2.85, 2.85 * (BADGE_H / BADGE_W), 1)
+  sprite.visible = false
+  sprite.renderOrder = 2
+  stand.add(sprite)
+  return { sprite, canvas, ctx, tex }
 }
 
 function placeRig(
@@ -800,7 +854,45 @@ function buildStand(): THREE.Group {
   }
   const sign = signBoard('PluckAndPocket')
   sign.position.set(0, 1.15, 0.42)
-  group.add(counter, top, cloth, sign)
+  const shelf = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.08, 0.5), lambert(0xe0b56a))
+  shelf.position.set(0, 0.78, -0.82)
+  shelf.castShadow = true
+  shelf.receiveShadow = true
+  const legGeo = new THREE.BoxGeometry(0.08, 0.74, 0.08)
+  for (const x of [-0.72, 0.72]) {
+    const leg = new THREE.Mesh(legGeo, lambert(0x7a4a28))
+    leg.position.set(x, 0.37, -0.9)
+    leg.castShadow = true
+    group.add(leg)
+  }
+  const leftCrate = openCrate()
+  leftCrate.position.set(-1.12, 0, -0.78)
+  const rightCrate = openCrate()
+  rightCrate.position.set(1.12, 0, -0.78)
+  group.add(counter, top, cloth, sign, shelf, leftCrate, rightCrate)
+  return group
+}
+
+function openCrate(): THREE.Group {
+  const group = new THREE.Group()
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 0.4), lambert(0x8a5a32))
+  floor.position.y = 0.2
+  floor.castShadow = true
+  floor.receiveShadow = true
+  const wallH = 0.26
+  const wood = lambert(0xa56b3c)
+  const sideGeo = new THREE.BoxGeometry(0.05, wallH, 0.4)
+  const endGeo = new THREE.BoxGeometry(0.46, wallH, 0.05)
+  const left = new THREE.Mesh(sideGeo, wood)
+  const right = new THREE.Mesh(sideGeo, wood)
+  const front = new THREE.Mesh(endGeo, wood)
+  const back = new THREE.Mesh(endGeo, wood)
+  left.position.set(-0.2, 0.2 + wallH / 2, 0)
+  right.position.set(0.2, 0.2 + wallH / 2, 0)
+  front.position.set(0, 0.2 + wallH / 2, -0.175)
+  back.position.set(0, 0.2 + wallH / 2, 0.175)
+  for (const wall of [left, right, front, back]) wall.castShadow = true
+  group.add(floor, left, right, front, back)
   return group
 }
 
@@ -988,6 +1080,83 @@ function signBoard(text: string): THREE.Mesh {
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.4, 0.06), new THREE.MeshLambertMaterial({ map: tex }))
   mesh.castShadow = true
   return mesh
+}
+
+function visibleStandGoods(stand: Record<ItemId, number>, limit: number): ItemId[] {
+  const stocked = ITEM_IDS.filter((id) => (stand[id] ?? 0) > 0)
+  const show = new Map<ItemId, number>()
+  let remaining = 0
+  for (const id of stocked) remaining += stand[id] ?? 0
+  remaining = Math.min(limit, remaining)
+  for (const id of stocked) {
+    if (remaining <= 0) break
+    show.set(id, 1)
+    remaining -= 1
+  }
+  let guard = 0
+  while (remaining > 0 && guard < limit) {
+    guard += 1
+    let placed = false
+    for (const id of stocked) {
+      if (remaining <= 0) break
+      const have = show.get(id) ?? 0
+      if (have >= (stand[id] ?? 0)) continue
+      show.set(id, have + 1)
+      remaining -= 1
+      placed = true
+    }
+    if (!placed) break
+  }
+  const out: ItemId[] = []
+  for (const id of ITEM_IDS) {
+    const count = show.get(id) ?? 0
+    for (let i = 0; i < count; i++) out.push(id)
+  }
+  return out
+}
+
+function paintStandBadge(ctx: CanvasRenderingContext2D, text: string): void {
+  ctx.clearRect(0, 0, BADGE_W, BADGE_H)
+  const parts = text.split(' · ')
+  const maxW = BADGE_W - 72
+  let font = 58
+  let lines = [text]
+  while (font >= 30) {
+    ctx.font = `700 ${font}px sans-serif`
+    lines = wrapBadge(ctx, parts, maxW)
+    const widest = Math.max(...lines.map((line) => ctx.measureText(line).width))
+    if (widest <= maxW && lines.length <= 2) break
+    font -= 4
+  }
+  ctx.font = `700 ${font}px sans-serif`
+  const lineH = font + 10
+  const pillH = Math.min(BADGE_H - 12, lines.length * lineH + 28)
+  const pillW = BADGE_W - 16
+  const y = (BADGE_H - pillH) / 2
+  ctx.fillStyle = 'rgba(255,248,236,0.96)'
+  roundRect(ctx, 8, y, pillW, pillH, pillH / 2)
+  ctx.fill()
+  ctx.fillStyle = '#245024'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  const startY = BADGE_H / 2 - ((lines.length - 1) * lineH) / 2
+  lines.forEach((line, index) => ctx.fillText(line, BADGE_W / 2, startY + index * lineH))
+}
+
+function wrapBadge(ctx: CanvasRenderingContext2D, parts: string[], maxW: number): string[] {
+  const lines: string[] = []
+  let line = ''
+  for (const part of parts) {
+    const next = line ? `${line} · ${part}` : part
+    if (line && ctx.measureText(next).width > maxW) {
+      lines.push(line)
+      line = part
+    } else {
+      line = next
+    }
+  }
+  if (line) lines.push(line)
+  return lines
 }
 
 function paintPad(ctx: CanvasRenderingContext2D, title: string, sub: string): void {

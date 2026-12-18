@@ -19,11 +19,12 @@ import {
   harvestRadius,
   maxLevel,
   moveSpeed,
+  standBadgeText,
   standCap,
   upgradeCosts,
 } from '../src/game/economy'
-import { BOUNDS, FEEDERS, PADS, STAND_POINT } from '../src/game/layout'
-import { FarmSim, TUNE, coinValueSum, syncHelpers, wealth, type FarmState } from '../src/game/sim'
+import { BOUNDS, CUSTOMER_ROAD, FEEDERS, PADS, STAND_BODY, STAND_POINT } from '../src/game/layout'
+import { FarmSim, TUNE, coinValueSum, syncHelpers, wealth, type CustomerState, type FarmState } from '../src/game/sim'
 import { SAVE_KEY, type StorageLike, clearState, fromSave, loadState, toSave, writeState } from '../src/game/storage'
 import { UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
 
@@ -406,6 +407,112 @@ function crewKeepsWorking(hands: number, hustle: number): void {
   check(sawMilk, `${label} reach the cows`)
 }
 
+function customersStayOffTheStandAndFarmer(): void {
+  const empty = standBadgeText({ hay: 0, corn: 0, flower: 0, berry: 0, egg: 0, milk: 0 })
+  check(empty === '', 'an empty stand has no badge text')
+  check(
+    standBadgeText({ hay: 3, corn: 2, flower: 0, berry: 0, egg: 0, milk: 0 }) === 'Hay 3 · Corn 2',
+    'the stand badge lists what is stocked',
+  )
+
+  const step = 1 / 60
+  const rush = new FarmSim()
+  rush.state.upgrades.cashier = 3
+  rush.state.stand = { hay: 24, corn: 4, flower: 0, berry: 0, egg: 2, milk: 0 }
+  rush.state.customerTimer = 0
+  rush.placePlayer(STAND_POINT.x, STAND_POINT.z)
+  const seen = new Set<CustomerState['phase']>()
+  let clip = ''
+  const frames = 28 * 60
+  for (let frame = 0; frame < frames; frame++) {
+    const intent = paceFarmer(frame)
+    rush.tick(step, intent.x, intent.z)
+    clip = noteCustomerClip(rush, clip)
+    for (const customer of rush.state.customers) seen.add(customer.phase)
+  }
+  check(clip === '', clip || 'customers stay clear while the farmer works the stand')
+  check(seen.has('approach') && seen.has('buy') && seen.has('leave'), 'customers approach, buy, and leave along the road')
+  check(rush.state.stats.sold > 2, 'shoppers still buy from the road side of the stand')
+
+  const line = new FarmSim()
+  line.state.stand = { hay: 8, corn: 0, flower: 0, berry: 0, egg: 0, milk: 0 }
+  line.state.customerTimer = 30
+  line.placePlayer(0.15, -0.55)
+  line.state.customers = [
+    { id: 1, x: 0, z: -4.9, yaw: 0, phase: 'buy', wait: 2.4, moving: false, lane: 1 },
+    { id: 2, x: -4.6, z: -5.35, yaw: 0, phase: 'approach', wait: 0, moving: true, lane: -1 },
+    { id: 3, x: 4.8, z: -5.35, yaw: 0, phase: 'approach', wait: 0, moving: true, lane: 1 },
+  ]
+  let queued = false
+  let lineClip = ''
+  for (let frame = 0; frame < 8 * 60; frame++) {
+    line.tick(step, 0, -1)
+    lineClip = noteCustomerClip(line, lineClip)
+    for (const customer of line.state.customers) {
+      if (customer.phase === 'queue') queued = true
+      seen.add(customer.phase)
+    }
+  }
+  check(lineClip === '', lineClip || 'a queue stays clear of the stand and the farmer')
+  check(queued, 'a customer waits in the queue while another is buying')
+  check(line.state.stats.sold > 0, 'the customer at the counter still completes the sale')
+  check(line.state.customers.some((customer) => customer.phase === 'leave') || line.state.stats.sold > 0, 'buying ends in leaving')
+
+  const blocked = new FarmSim()
+  blocked.state.upgrades.cashier = 3
+  blocked.state.stand = { hay: 12, corn: 2, flower: 0, berry: 0, egg: 0, milk: 0 }
+  blocked.state.customerTimer = 0
+  let blockedClip = ''
+  const blockedSeen = new Set<CustomerState['phase']>()
+  for (let frame = 0; frame < 10 * 60; frame++) {
+    const angle = frame / 18
+    blocked.placePlayer(Math.cos(angle) * 0.85, -4.95 + Math.sin(angle) * 0.25)
+    blocked.tick(step, 0, 0)
+    blockedClip = noteCustomerClip(blocked, blockedClip)
+    for (const customer of blocked.state.customers) blockedSeen.add(customer.phase)
+  }
+  check(blockedClip === '', blockedClip || 'customers step around a farmer standing on the road')
+  check(blockedSeen.has('approach'), 'customers still approach while the farmer blocks the counter')
+  check(blockedSeen.has('queue') || blockedSeen.has('buy') || blockedSeen.has('leave'), 'customers keep a phase on the road')
+}
+
+function paceFarmer(frame: number): { x: number; z: number } {
+  const t = frame / 60
+  if (t < 5) return { x: 0, z: -1 }
+  if (t < 10) return { x: Math.sin(t * 1.4) > 0 ? 1 : -1, z: -0.45 }
+  if (t < 14) return { x: 0.2, z: 1 }
+  const angle = t * 0.8
+  return { x: Math.cos(angle), z: Math.sin(angle) * 0.35 - 0.4 }
+}
+
+function noteCustomerClip(sim: FarmSim, prior: string): string {
+  if (prior) return prior
+  const radius = TUNE.customerRadius
+  const customers = sim.state.customers
+  for (let i = 0; i < customers.length; i++) {
+    const customer = customers[i]
+    if (customer.z > CUSTOMER_ROAD.maxZ + 0.02 || customer.z < CUSTOMER_ROAD.minZ - 0.02) {
+      return `customer ${customer.id} left the road during ${customer.phase} at ${customer.x.toFixed(2)},${customer.z.toFixed(2)}`
+    }
+    const standD = Math.hypot(customer.x - STAND_BODY.x, customer.z - STAND_BODY.z)
+    if (standD < STAND_BODY.r + radius - 1e-3) {
+      return `customer ${customer.id} overlaps the stand during ${customer.phase}`
+    }
+    const playerD = Math.hypot(customer.x - sim.state.player.x, customer.z - sim.state.player.z)
+    if (playerD < TUNE.playerRadius + radius - 1e-3) {
+      return `customer ${customer.id} overlaps the farmer during ${customer.phase}`
+    }
+    for (let j = i + 1; j < customers.length; j++) {
+      const other = customers[j]
+      const pair = Math.hypot(customer.x - other.x, customer.z - other.z)
+      if (pair < radius * 2 - 1e-3) {
+        return `customers ${customer.id} and ${other.id} overlap during ${customer.phase}/${other.phase} dist=${pair.toFixed(3)} at ${customer.x.toFixed(2)},${customer.z.toFixed(2)} and ${other.x.toFixed(2)},${other.z.toFixed(2)} player ${sim.state.player.x.toFixed(2)},${sim.state.player.z.toFixed(2)}`
+      }
+    }
+  }
+  return ''
+}
+
 function collision(): void {
   const sim = new FarmSim()
   sim.placePlayer(0, -2.2)
@@ -612,6 +719,7 @@ padsAndUpgrades()
 helpersWork()
 helpersWalkAroundTheCoop()
 collision()
+customersStayOffTheStandAndFarmer()
 saving()
 dayOnTheFarm()
 
