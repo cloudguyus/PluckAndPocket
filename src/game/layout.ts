@@ -12,9 +12,22 @@ export const BOARD = { x: -2.6, z: -1.45, r: 0.42 }
 export const CASHIER_POINT = { x: 0.2, z: -3.72 }
 export const COIN_SPILL = { x: 0.15, z: -2.0 }
 
-export const CUSTOMER_SPAWN_Z = -4.7
-export const CUSTOMER_GOAL = { x: 0, z: -1.92 }
-export const CUSTOMER_EXIT_Z = -5.9
+/** Customers stay on the road, on the stand's front face. The yard is +Z of this band. */
+export const CUSTOMER_SPAWN_Z = -5.35
+export const CUSTOMER_ROAD = { minX: -5.9, maxX: 5.9, minZ: -6.2, maxZ: -4.78 }
+
+const CUSTOMER_SLOTS = [
+  { x: 0, z: -4.9 },
+  { x: -0.78, z: -5.22 },
+  { x: 0.78, z: -5.22 },
+  { x: 0, z: -5.72 },
+] as const
+
+/** Queue slot on the road-facing side of the stand. Index 0 is the counter. */
+export function customerSlot(index: number): { x: number; z: number } {
+  const slot = CUSTOMER_SLOTS[Math.max(0, Math.min(CUSTOMER_SLOTS.length - 1, index))]
+  return slot
+}
 
 export const HELPER_HOMES = [
   { x: -0.85, z: -0.15 },

@@ -226,6 +226,16 @@ export function standCount(stand: Record<ItemId, number>): number {
   return n
 }
 
+/** World-label text for what is on the stand. Empty string when nothing is stocked. */
+export function standBadgeText(stand: Record<ItemId, number>): string {
+  const parts: string[] = []
+  for (const id of ITEM_IDS) {
+    const count = stand[id] ?? 0
+    if (count > 0) parts.push(`${ITEM_NAME[id]} ${count}`)
+  }
+  return parts.join(' · ')
+}
+
 export function emptyStand(): Record<ItemId, number> {
   return { hay: 0, corn: 0, flower: 0, berry: 0, egg: 0, milk: 0 }
 }

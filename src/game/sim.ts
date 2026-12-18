@@ -29,13 +29,14 @@ import {
   BOUNDS,
   COIN_SPILL,
   CROPS,
-  CUSTOMER_EXIT_Z,
-  CUSTOMER_GOAL,
+  CUSTOMER_ROAD,
   CUSTOMER_SPAWN_Z,
+  customerSlot,
   FEEDERS,
   HELPER_HOMES,
   PADS,
   PLAYER_SPAWN,
+  STAND_BODY,
   STAND_POINT,
   STARTER_COINS,
   obstaclesFor,
@@ -64,6 +65,7 @@ export const TUNE = {
   payPerSecond: 20,
   customerSpeed: 2.1,
   customerWait: 0.3,
+  customerRadius: 0.28,
   coinCap: 56,
   gravity: 14,
 } as const
@@ -114,9 +116,11 @@ export interface CustomerState {
   x: number
   z: number
   yaw: number
-  phase: 'approach' | 'buy' | 'leave'
+  phase: 'approach' | 'queue' | 'buy' | 'leave'
   wait: number
   moving: boolean
+  /** -1 leaves to the left of the road, +1 to the right. */
+  lane: number
 }
 
 export interface CoinState {
@@ -611,32 +615,50 @@ function customers(state: FarmState, events: SimEvent[], dt: number): void {
   if (stocked) state.customerTimer -= dt
   if (stocked && state.customerTimer <= 0 && state.customers.length < customerCap(state.upgrades)) {
     state.customerTimer = spawnInterval(state.upgrades)
-    const spread = nextRand(state) * 2.4 - 1.2
+    const side = nextRand(state) < 0.5 ? -1 : 1
+    let x = side * (4.7 + nextRand(state) * 0.8)
+    for (let guard = 0; guard < 4; guard++) {
+      const crowded = state.customers.some((other) => Math.hypot(other.x - x, other.z - CUSTOMER_SPAWN_Z) < 0.7)
+      if (!crowded) break
+      x = side * (4.1 + nextRand(state) * 1.4)
+    }
     state.customers.push({
       id: state.nextId++,
-      x: spread,
+      x,
       z: CUSTOMER_SPAWN_Z,
-      yaw: 0,
+      yaw: side > 0 ? -Math.PI / 2 : Math.PI / 2,
       phase: 'approach',
       wait: 0,
       moving: true,
+      lane: side,
     })
   }
 
+  const lineup = state.customers.filter((customer) => customer.phase !== 'leave')
+  lineup.sort((a, b) => a.id - b.id)
+  const slotOf = new Map<number, number>()
+  lineup.forEach((customer, index) => slotOf.set(customer.id, index))
+
   for (let i = state.customers.length - 1; i >= 0; i--) {
     const customer = state.customers[i]
-    if (customer.phase === 'approach') {
-      const goalX = CUSTOMER_GOAL.x + ((customer.id % 3) - 1) * 0.38
-      stepAgent(state, customer, goalX, CUSTOMER_GOAL.z, TUNE.customerSpeed, dt, false)
-      if (Math.hypot(customer.x - goalX, customer.z - CUSTOMER_GOAL.z) < 0.28) {
-        customer.phase = 'buy'
-        customer.wait = TUNE.customerWait
-        customer.moving = false
-        customer.yaw = Math.atan2(0, -1)
-      }
-    } else if (customer.phase === 'buy') {
-      customer.moving = false
+    if (customer.phase === 'leave') {
+      const exitX = customer.lane < 0 ? CUSTOMER_ROAD.minX + 0.2 : CUSTOMER_ROAD.maxX - 0.2
+      const exitZ = CUSTOMER_SPAWN_Z
+      stepCustomer(state, customer, exitX, exitZ, dt)
+      if (Math.hypot(customer.x - exitX, customer.z - exitZ) < 0.34) state.customers.splice(i, 1)
+      continue
+    }
+
+    const slot = customerSlot(slotOf.get(customer.id) ?? 0)
+    const slotIndex = slotOf.get(customer.id) ?? 0
+    const dist = Math.hypot(customer.x - slot.x, customer.z - slot.z)
+    if (customer.phase === 'buy') {
       customer.wait -= dt
+      if (dist > 0.08) stepCustomer(state, customer, slot.x, slot.z, dt)
+      else {
+        customer.moving = false
+        customer.yaw = lerpAngle(customer.yaw, 0, 1 - Math.exp(-10 * dt))
+      }
       if (customer.wait <= 0) {
         const item = topStock(state.stand)
         if (item) {
@@ -647,13 +669,148 @@ function customers(state: FarmState, events: SimEvent[], dt: number): void {
           spill(state, events, COIN_SPILL.x + (nextRand(state) - 0.5) * 0.3, COIN_SPILL.z, value)
         }
         customer.phase = 'leave'
+        customer.moving = true
+      }
+      continue
+    }
+
+    const hold = customer.phase === 'queue' ? 0.42 : 0.22
+    if (dist <= hold) {
+      customer.yaw = lerpAngle(customer.yaw, 0, 1 - Math.exp(-10 * dt))
+      if (slotIndex === 0) {
+        customer.phase = 'buy'
+        customer.wait = TUNE.customerWait
+        customer.moving = false
+      } else {
+        customer.phase = 'queue'
+        if (dist > 0.06) stepCustomer(state, customer, slot.x, slot.z, dt)
+        else customer.moving = false
       }
     } else {
-      const exitX = customer.x * 0.4 + (customer.x < 0 ? -1.4 : 1.4)
-      stepAgent(state, customer, exitX, CUSTOMER_EXIT_Z, TUNE.customerSpeed, dt, false)
-      if (customer.z <= CUSTOMER_EXIT_Z + 0.15) state.customers.splice(i, 1)
+      customer.phase = 'approach'
+      stepCustomer(state, customer, slot.x, slot.z, dt)
     }
   }
+
+  separateCustomers(state)
+}
+
+function stepCustomer(state: FarmState, customer: CustomerState, tx: number, tz: number, dt: number): void {
+  let dx = tx - customer.x
+  let dz = tz - customer.z
+  const dist = Math.hypot(dx, dz)
+  if (dist < 0.04) {
+    customer.moving = false
+    return
+  }
+  let ax = 0
+  let az = 0
+  const bump = (ox: number, oz: number, min: number) => {
+    const oxd = customer.x - ox
+    const ozd = customer.z - oz
+    const od = Math.hypot(oxd, ozd)
+    if (od < 1e-4 || od >= min) return
+    const weight = (min - od) / min
+    ax += (oxd / od) * weight
+    az += (ozd / od) * weight
+  }
+  bump(state.player.x, state.player.z, TUNE.playerRadius + TUNE.customerRadius + 0.5)
+  for (const other of state.customers) {
+    if (other.id === customer.id) continue
+    bump(other.x, other.z, TUNE.customerRadius * 2 + 0.3)
+  }
+  dx += ax * dist
+  dz += az * dist
+  const mag = Math.hypot(dx, dz) || 1
+  const step = Math.min(dist, TUNE.customerSpeed * dt)
+  customer.x += (dx / mag) * step
+  customer.z += (dz / mag) * step
+  customer.moving = true
+  customer.yaw = lerpAngle(customer.yaw, Math.atan2(dx, dz), 1 - Math.exp(-10 * dt))
+}
+
+/** Keep shoppers off the stand, off the farmer, and off each other. */
+function separateCustomers(state: FarmState): void {
+  const radius = TUNE.customerRadius
+  const minStand = STAND_BODY.r + radius + 0.02
+  const minPlayer = TUNE.playerRadius + radius + 0.02
+  const minPair = radius * 2 + 0.02
+  for (let pass = 0; pass < 6; pass++) {
+    for (const customer of state.customers) {
+      shoveCircle(customer, STAND_BODY.x, STAND_BODY.z, minStand, true)
+      clearPlayer(customer, state.player.x, state.player.z, minPlayer)
+      clampCustomer(customer)
+    }
+    for (let i = 0; i < state.customers.length; i++) {
+      for (let j = i + 1; j < state.customers.length; j++) {
+        splitPair(state.customers[i], state.customers[j], minPair)
+      }
+    }
+  }
+  for (const customer of state.customers) clampCustomer(customer)
+}
+
+function splitPair(a: CustomerState, b: CustomerState, minDist: number): void {
+  let dx = b.x - a.x
+  let dz = b.z - a.z
+  let dist = Math.hypot(dx, dz)
+  if (dist >= minDist) return
+  if (dist < 1e-5) {
+    dx = 1
+    dz = 0
+    dist = 1
+  }
+  const push = (minDist - dist) / 2
+  const nx = dx / dist
+  const nz = dz / dist
+  a.x -= nx * push
+  a.z -= nz * push
+  b.x += nx * push
+  b.z += nz * push
+}
+
+function shoveCircle(body: { x: number; z: number }, ox: number, oz: number, minDist: number, preferSouth: boolean): void {
+  let dx = body.x - ox
+  let dz = body.z - oz
+  let dist = Math.hypot(dx, dz)
+  if (dist >= minDist) return
+  if (dist < 1e-5) {
+    dx = 0
+    dz = preferSouth ? -1 : 1
+    dist = 1
+  }
+  body.x = ox + (dx / dist) * minDist
+  body.z = oz + (dz / dist) * minDist
+}
+
+/** Push one shopper off the farmer. A farther shopper is never pulled back in. */
+function clearPlayer(customer: CustomerState, px: number, pz: number, minDist: number): void {
+  let dx = customer.x - px
+  let dz = customer.z - pz
+  const dist = Math.hypot(dx, dz)
+  if (dist >= minDist) return
+  if (dist < 1e-4) {
+    dx = customer.lane < 0 ? -1 : 1
+    dz = -0.2
+  }
+  const norm = Math.hypot(dx, dz) || 1
+  let x = px + (dx / norm) * minDist
+  let z = pz + (dz / norm) * minDist
+  z = clamp(z, CUSTOMER_ROAD.minZ, CUSTOMER_ROAD.maxZ)
+  const gapZ = z - pz
+  const reach = Math.sqrt(Math.max(0, minDist * minDist - gapZ * gapZ))
+  const sign = dx < 0 ? -1 : 1
+  const outward = px + sign * reach
+  x = sign > 0 ? Math.max(x, outward) : Math.min(x, outward)
+  if (sign > 0) x = Math.max(customer.x, x)
+  else x = Math.min(customer.x, x)
+  customer.x = x
+  customer.z = z
+}
+
+function clampCustomer(customer: CustomerState): void {
+  customer.x = clamp(customer.x, CUSTOMER_ROAD.minX, CUSTOMER_ROAD.maxX)
+  customer.z = clamp(customer.z, CUSTOMER_ROAD.minZ, CUSTOMER_ROAD.maxZ)
 }
 
 function coins(state: FarmState, events: SimEvent[], dt: number): void {
