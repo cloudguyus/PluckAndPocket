@@ -1,1 +1,127 @@
 # PluckAndPocket
+
+PluckAndPocket is a portrait 3D auto-farming game. Walk a little farm, pluck hay, corn, flowers, and berries, feed the chickens and cows, and stock a stand that sells itself. It is an original game: the name, crops, and yard are not from Township or any other title.
+
+Progress stays in `localStorage` on the device. There are no accounts, ads, or servers.
+
+Rendering is [Three.js](https://threejs.org/) (MIT). The farmer, crops, animals, stand, and yard are drawn in code.
+
+## Play
+
+- Drag anywhere. A thumbstick appears under your finger. WASD and the arrow keys do the same thing on a desktop.
+- Walk onto ripe crops. They pop into the stack on the farmer's back. Pockets start at 5.
+- Walk up to the farm stand. The stack stocks itself, one good at a time.
+- Customers walk up, buy the priciest thing on the stand, and spill coins. Four loose coins also sit in the yard. They stay put until you walk, then they arc into your pocket.
+- Glowing pads sit in the yard. Stand on one and it drinks coins until that plot opens. Progress is kept if you step off.
+- Chickens eat one hay or one corn, then lay an egg you can pick up. Cows eat two hay, then give milk.
+- Upgrades, from the button, spend coins on pockets, boots, quicker hands, a longer reach, farmhands, helper hustle, and a cashier.
+- Farmhands harvest ripe crops, carry feed to the coops and the pasture, and stock the stand. The cashier brings customers faster and makes the stand hold more.
+- Settings has mute and Reset Farm. Reset asks for a second tap.
+
+The first drag or key press unlocks sound. Mute keeps that choice in the save.
+
+## Economy
+
+Sell prices are coins per item. Growth is the time from a fresh pluck back to ripe.
+
+| Good | Grows or is made | Sells for | Notes |
+| --- | --- | --- | --- |
+| Hay | 4.0s | 3 | Also feeds chickens and cows |
+| Corn | 6.5s | 5 | Also feeds chickens |
+| Flowers | 8.0s | 8 | |
+| Berries | 5.5s | 6 | |
+| Eggs | 6.0s after 1 hay or corn | 10 | Three chickens in the coop |
+| Milk | 9.0s after 2 hay | 16 | Two cows |
+
+| Plot | Cost | What opens |
+| --- | --- | --- |
+| Hay field | free | 4 hay patches, the stand, and 4 loose coins |
+| Corn patch | 36 | 6 corn stalks |
+| Chicken coop | 80 | 3 chickens and a feeder |
+| Flower garden | 140 | 4 flower beds |
+| Berry row | 240 | 4 berry bushes |
+| Cow pasture | 420 | 2 cows and a trough |
+
+Pads take 20 coins a second while you stand on them, and they never charge past the price.
+
+| Upgrade | Levels | Effect | Costs |
+| --- | --- | --- | --- |
+| Pockets | 6 | Carry 5, then 8, 12, 16, 22, 30 | 20, 50, 110, 200, 360 |
+| Boots | 5 | Move speed 3.5, then 4.2, 5.0, 5.9, 6.9 | 15, 40, 90, 180 |
+| Quick hands | 5 | Seconds between plucks 0.22, then 0.16, 0.12, 0.09, 0.06 | 25, 60, 130, 240 |
+| Long reach | 4 | Harvest radius 0.95, then 1.3, 1.7, 2.15 | 30, 80, 170 |
+| Farmhands | 4 | 0, then 1, 2, or 3 helpers | 70, 180, 400 |
+| Hustle | 4 | Helper speed ×1, ×1.35, ×1.7, ×2.1 | 50, 120, 250 |
+| Cashier | 4 | Customers every 2.05s, then 1.45, 1.0, 0.72. Stand holds 12, then 18, 26, 36 | 90, 160, 300 |
+
+Hustle can be bought only after the first farmhand. Each farmhand carries 4 goods and walks at 2.45 times the hustle multiplier. Customers buy the highest-priced good on the stand. Without a cashier, two customers can be in the yard; a cashier allows up to 3, then 4.
+
+The visible stack on the farmer's back shows up to 16 items. The pocket counter shows the full count.
+
+## Run locally
+
+Node 20 or newer.
+
+```bash
+npm install
+npm run dev
+```
+
+Vite prints a local URL. On a phone on the same network, use the Network URL (`npm run dev` binds to the host).
+
+```bash
+npm test          # economy, progression, and save/load checks
+npm run build     # typecheck, run those checks, write dist/
+npm run preview   # serve dist/
+```
+
+`npm test` drives the farm simulation headless. It does not open a window. The same checks run again inside `npm run build`.
+
+## Save
+
+The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, and mute. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
+
+## Deploy on Vercel
+
+The app is a static Vite build. No environment variables. [Lobshot](https://github.com/cloudguyus/Lobshot) uses the same shape: import the GitHub repo, and [`vercel.json`](vercel.json) sets the Vite build.
+
+1. Merge this branch to `main`.
+2. In the Vercel team CloudGuyUS, import `cloudguyus/PluckAndPocket`.
+3. Framework preset: **Vite**. Root directory: the repository root.
+4. Build command: `npm run build`. Output directory: `dist`. [`vercel.json`](vercel.json) sets both.
+5. Deploy. Production can follow `main` the same way Lobshot follows `main` to [lobshot.vercel.app](https://lobshot.vercel.app).
+
+`vite.config.ts` uses `base: './'`, so the built files also load from a nested path or from a later Capacitor web view.
+
+## iPhone Safari and home screen
+
+- The yard is built for a tall portrait phone. The camera sits at an angle above the farmer.
+- The page uses `100dvh`, `viewport-fit=cover`, and `touch-action: none`, and the HUD pads for the safe area.
+- `manifest.webmanifest`, `theme-color`, `apple-mobile-web-app-capable`, the related Apple meta tags, and the apple touch icon are included, so Safari’s Share sheet can **Add to Home Screen**. The installed icon opens PluckAndPocket full screen.
+- The renderer caps the pixel ratio (1.5 on coarse pointers) and uses a 512px shadow map on touch screens.
+- The HUD is created once. A frame only changes a label when its text changed.
+- If WebGL is missing, the page shows a short message instead of a blank canvas.
+- There is no service worker, so the first load still needs a network and an update cannot get stuck in an old cache.
+
+## Layout
+
+```
+index.html              PWA metadata and the canvas shell
+src/game/economy.ts     prices, timings, upgrades
+src/game/layout.ts      yard coordinates
+src/game/sim.ts         movement, growth, sales, helpers
+src/game/storage.ts     localStorage save
+src/game/world.ts       Three.js yard
+src/game/input.ts       floating thumbstick
+src/game/hud.ts         coins, upgrades, settings
+src/game/audio.ts       synthesized effects
+public/                 manifest and icons
+scripts/simulate.ts     economy and save checks
+vercel.json             static build settings
+```
+
+## Limits
+
+- This repo was checked in desktop Chrome, including a tall window, not on a physical iPhone.
+- The visible backpack shows the top 16 carried items. The counter is the full stack.
+- Farmhands path in straight lines and slide around the stand, the coop, and the scarecrow. They do not pick up coins. You still walk the coins home, which is the pocket part of the game.

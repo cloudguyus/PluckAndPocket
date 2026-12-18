@@ -1,0 +1,323 @@
+import {
+  ITEM_NAME,
+  PLOTS,
+  UPGRADE_BLURB,
+  UPGRADE_NAME,
+  buyBlock,
+  carryCap,
+  standCount,
+  upgradeValueText,
+} from './economy'
+import { activePad, coinValueSum, type FarmState } from './sim'
+import { UPGRADE_IDS, type ItemId, type UpgradeId } from './types'
+
+interface UpgradeRow {
+  id: UpgradeId
+  button: HTMLButtonElement
+  title: HTMLElement
+  detail: HTMLElement
+  blurb: HTMLElement
+  action: HTMLElement
+}
+
+/**
+ * The HUD is built once. Each frame only writes a node when its text changed,
+ * so a 60fps loop does not rebuild the DOM.
+ */
+export class Hud {
+  private readonly coins: HTMLElement
+  private readonly carry: HTMLElement
+  private readonly stock: HTMLElement
+  private readonly hint: HTMLElement
+  private readonly prompt: HTMLElement
+  private readonly mute: HTMLButtonElement
+  private readonly upgradesButton: HTMLButtonElement
+  private readonly settingsButton: HTMLButtonElement
+  private readonly upgradeScrim: HTMLElement
+  private readonly settingsScrim: HTMLElement
+  private readonly upgradePurse: HTMLElement
+  private readonly rows: UpgradeRow[]
+  private readonly resetButton: HTMLButtonElement
+  private readonly settingsMute: HTMLButtonElement
+  private coinText = ''
+  private carryText = ''
+  private stockText = ''
+  private hintText = ''
+  private promptText = ''
+  private upgradeSig = ''
+  private resetArmed = false
+  private resetTimer = 0
+
+  constructor(
+    root: HTMLElement,
+    private readonly actions: {
+      toggleMute: () => void
+      buy: (id: UpgradeId) => void
+      reset: () => void
+    },
+  ) {
+    root.innerHTML = `
+      <div id="stick" hidden>
+        <div class="stick-base"></div>
+        <div class="stick-knob"></div>
+      </div>
+      <div id="veil">
+        <p class="eyebrow">A pocket farm</p>
+        <h1>PluckAndPocket</h1>
+        <p>Drag anywhere to walk.</p>
+      </div>
+      <header class="hud">
+        <div class="hud-main">
+          <p class="coin-count" id="coins">0</p>
+          <p class="carry" id="carry">Empty pockets</p>
+          <p class="stock" id="stock">Stand is empty</p>
+        </div>
+        <div class="hud-side">
+          <button type="button" class="icon-btn" id="mute" aria-label="Mute sound">Mute</button>
+          <button type="button" class="icon-btn" id="settings" aria-label="Settings">Settings</button>
+        </div>
+      </header>
+      <p class="hint" id="hint"></p>
+      <div class="prompt" id="prompt" hidden></div>
+      <button type="button" class="upgrades-btn" id="open-upgrades">Upgrades</button>
+      <div class="scrim" id="upgrade-scrim" hidden>
+        <div class="sheet" role="dialog" aria-labelledby="upgrade-title">
+          <div class="sheet-head">
+            <h2 id="upgrade-title">Upgrades</h2>
+            <button type="button" class="text-link" id="upgrade-close">Close</button>
+          </div>
+          <p class="shop-balance" id="upgrade-purse">0 coins</p>
+          <div class="shop-list" id="upgrade-list"></div>
+        </div>
+      </div>
+      <div class="scrim" id="settings-scrim" hidden>
+        <div class="sheet" role="dialog" aria-labelledby="settings-title">
+          <div class="sheet-head">
+            <h2 id="settings-title">PluckAndPocket</h2>
+            <button type="button" class="text-link" id="settings-close">Close</button>
+          </div>
+          <p class="fine">Walk with the thumbstick. Pluck ripe crops, feed hay or corn to the chickens, and stock the stand. Customers pay in coins that fly to you. Stand on a glowing pad to open the next field. Hire farmhands when you want the yard to run itself.</p>
+          <div class="stack">
+            <button type="button" class="secondary" id="settings-mute">Mute</button>
+            <button type="button" class="secondary danger" id="reset">Reset Farm</button>
+            <button type="button" class="primary" id="settings-done">Back to the farm</button>
+          </div>
+        </div>
+      </div>
+    `
+
+    this.coins = must(root, '#coins')
+    this.carry = must(root, '#carry')
+    this.stock = must(root, '#stock')
+    this.hint = must(root, '#hint')
+    this.prompt = must(root, '#prompt')
+    this.mute = mustButton(root, '#mute')
+    this.settingsButton = mustButton(root, '#settings')
+    this.upgradesButton = mustButton(root, '#open-upgrades')
+    this.upgradeScrim = must(root, '#upgrade-scrim')
+    this.settingsScrim = must(root, '#settings-scrim')
+    this.upgradePurse = must(root, '#upgrade-purse')
+    this.resetButton = mustButton(root, '#reset')
+    this.settingsMute = mustButton(root, '#settings-mute')
+
+    const list = must(root, '#upgrade-list')
+    this.rows = UPGRADE_IDS.map((id) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'shop-item'
+      const title = document.createElement('span')
+      title.className = 'shop-item-top'
+      const detail = document.createElement('span')
+      const blurb = document.createElement('span')
+      blurb.className = 'shop-blurb'
+      const action = document.createElement('span')
+      action.className = 'shop-action'
+      button.append(title, detail, blurb, action)
+      button.addEventListener('click', () => this.actions.buy(id))
+      list.append(button)
+      return { id, button, title, detail, blurb, action }
+    })
+
+    this.mute.addEventListener('click', () => this.actions.toggleMute())
+    this.settingsMute.addEventListener('click', () => this.actions.toggleMute())
+    this.settingsButton.addEventListener('click', () => this.openSettings())
+    this.upgradesButton.addEventListener('click', () => {
+      this.upgradeScrim.hidden = false
+      this.upgradeSig = ''
+    })
+    mustButton(root, '#upgrade-close').addEventListener('click', () => {
+      this.upgradeScrim.hidden = true
+    })
+    mustButton(root, '#settings-close').addEventListener('click', () => this.closeSettings())
+    mustButton(root, '#settings-done').addEventListener('click', () => this.closeSettings())
+    this.resetButton.addEventListener('click', () => this.onReset())
+    this.upgradeScrim.addEventListener('pointerdown', (event) => {
+      if (event.target === this.upgradeScrim) this.upgradeScrim.hidden = true
+    })
+    this.settingsScrim.addEventListener('pointerdown', (event) => {
+      if (event.target === this.settingsScrim) this.closeSettings()
+    })
+  }
+
+  get stick(): HTMLElement {
+    return must(this.coins.closest('#ui') ?? document.body, '#stick')
+  }
+
+  get knob(): HTMLElement {
+    return this.stick.querySelector('.stick-knob') as HTMLElement
+  }
+
+  sheetOpen(): boolean {
+    return !this.upgradeScrim.hidden || !this.settingsScrim.hidden
+  }
+
+  dismissVeil(): void {
+    const veil = document.querySelector<HTMLElement>('#veil')
+    if (veil) veil.hidden = true
+  }
+
+  sync(state: FarmState): void {
+    const coinText = String(state.coins)
+    if (coinText !== this.coinText) {
+      const gained = this.coinText !== '' && state.coins > Number(this.coinText)
+      this.coinText = coinText
+      this.coins.textContent = coinText
+      if (gained) {
+        this.coins.classList.remove('pop')
+        void this.coins.offsetWidth
+        this.coins.classList.add('pop')
+      }
+    }
+
+    const carryText = carryLabel(state)
+    if (carryText !== this.carryText) {
+      this.carryText = carryText
+      this.carry.textContent = carryText
+    }
+
+    const stockText = stockLabel(state)
+    if (stockText !== this.stockText) {
+      this.stockText = stockText
+      this.stock.textContent = stockText
+    }
+
+    const hintText = hintFor(state)
+    if (hintText !== this.hintText) {
+      this.hintText = hintText
+      this.hint.hidden = hintText === ''
+      this.hint.textContent = hintText
+    }
+
+    const pad = activePad(state)
+    const promptText = pad ? `${PLOTS[pad.id].name}\n${pad.paid} / ${pad.cost}` : ''
+    if (promptText !== this.promptText) {
+      this.promptText = promptText
+      this.prompt.hidden = promptText === ''
+      this.prompt.textContent = promptText
+    }
+
+    const muteLabel = state.muted ? 'Sound' : 'Mute'
+    if (this.mute.textContent !== muteLabel) {
+      this.mute.textContent = muteLabel
+      this.mute.setAttribute('aria-label', state.muted ? 'Turn sound on' : 'Mute sound')
+      this.settingsMute.textContent = state.muted ? 'Sound on' : 'Mute sound'
+    }
+
+    if (!this.upgradeScrim.hidden) this.paintUpgrades(state)
+    if (this.resetArmed) {
+      this.resetTimer -= 1 / 60
+      if (this.resetTimer <= 0) this.disarmReset()
+    }
+  }
+
+  private paintUpgrades(state: FarmState): void {
+    const sig = `${state.coins}|${UPGRADE_IDS.map((id) => state.upgrades[id]).join('.')}`
+    if (sig === this.upgradeSig) return
+    this.upgradeSig = sig
+    this.upgradePurse.textContent = `${state.coins} coins`
+    for (const row of this.rows) {
+      const level = state.upgrades[row.id]
+      const gate = buyBlock(state.upgrades, state.coins, row.id)
+      row.title.textContent = UPGRADE_NAME[row.id]
+      row.detail.textContent = upgradeValueText(row.id, level)
+      row.blurb.textContent = UPGRADE_BLURB[row.id]
+      row.action.textContent =
+        gate.cost === null ? 'Maxed' : gate.ok ? `Buy · ${gate.cost}` : gate.reason === 'Need more coins' ? `${gate.cost} coins` : `${gate.reason} · ${gate.cost}`
+      row.button.disabled = !gate.ok
+    }
+  }
+
+  private openSettings(): void {
+    this.settingsScrim.hidden = false
+    this.disarmReset()
+  }
+
+  private closeSettings(): void {
+    this.settingsScrim.hidden = true
+    this.disarmReset()
+  }
+
+  private onReset(): void {
+    if (!this.resetArmed) {
+      this.resetArmed = true
+      this.resetTimer = 2.5
+      this.resetButton.textContent = 'Tap again to reset'
+      return
+    }
+    this.disarmReset()
+    this.closeSettings()
+    this.upgradeScrim.hidden = true
+    this.actions.reset()
+  }
+
+  private disarmReset(): void {
+    this.resetArmed = false
+    this.resetTimer = 0
+    this.resetButton.textContent = 'Reset Farm'
+  }
+}
+
+function carryLabel(state: FarmState): string {
+  const cap = carryCap(state.upgrades)
+  if (state.player.carry.length === 0) return `Pockets 0/${cap}`
+  return `Pockets ${state.player.carry.length}/${cap} · ${countLine(state.player.carry)}`
+}
+
+function stockLabel(state: FarmState): string {
+  if (standCount(state.stand) === 0) return 'Stand is empty'
+  const parts: string[] = []
+  const ids: ItemId[] = ['hay', 'corn', 'flower', 'berry', 'egg', 'milk']
+  for (const id of ids) {
+    if (state.stand[id] > 0) parts.push(`${ITEM_NAME[id]} ${state.stand[id]}`)
+  }
+  return `Stand · ${parts.join(' · ')}`
+}
+
+function countLine(items: readonly ItemId[]): string {
+  const counts = new Map<ItemId, number>()
+  for (const item of items) counts.set(item, (counts.get(item) ?? 0) + 1)
+  return [...counts.entries()].map(([id, count]) => `${ITEM_NAME[id]} ${count}`).join(' · ')
+}
+
+function hintFor(state: FarmState): string {
+  if (state.stats.harvested === 0) return 'Drag anywhere, or use WASD, and step onto the golden hay.'
+  if (state.stats.stocked === 0) return 'Carry the hay to the farm stand.'
+  if (state.stats.earned === 0 && coinValueSum(state) > 0) return 'Walk through the coins. They jump into your pocket.'
+  if (activePad(state)) return ''
+  if (state.player.carry.length > 0) return ''
+  if (!state.plots.corn.unlocked) return 'Stand on the glowing pad until the corn patch opens.'
+  if (state.upgrades.farmhands === 0 && state.plots.corn.unlocked) return 'Upgrades hires a farmhand to pluck, feed, and stock.'
+  return ''
+}
+
+function must(root: ParentNode, selector: string): HTMLElement {
+  const node = root.querySelector<HTMLElement>(selector)
+  if (!node) throw new Error(`Missing ${selector}`)
+  return node
+}
+
+function mustButton(root: ParentNode, selector: string): HTMLButtonElement {
+  const node = must(root, selector)
+  if (!(node instanceof HTMLButtonElement)) throw new Error(`Missing button ${selector}`)
+  return node
+}
