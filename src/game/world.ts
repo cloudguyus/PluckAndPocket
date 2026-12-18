@@ -1,0 +1,1019 @@
+import * as THREE from 'three'
+import { PLOTS } from './economy'
+import {
+  ANIMALS,
+  BOARD,
+  CASHIER_POINT,
+  COOP_BODY,
+  CROPS,
+  FEEDERS,
+  PADS,
+  SCARECROW,
+  STAND_BODY,
+} from './layout'
+import type { FarmState, SimEvent } from './sim'
+import type { ItemId, PlotId } from './types'
+
+const SKY = 0x9fd4f5
+
+interface Rig {
+  group: THREE.Group
+  bob: THREE.Group
+  legL: THREE.Object3D
+  legR: THREE.Object3D
+  armL: THREE.Object3D
+  armR: THREE.Object3D
+  stack: THREE.Group
+  items: THREE.Mesh[]
+  key: string
+}
+
+interface CropView {
+  plant: THREE.Group
+  weeds: THREE.Object3D
+  shown: number
+  pop: number
+  phase: number
+}
+
+interface PadView {
+  group: THREE.Group
+  ring: THREE.Object3D
+  canvas: HTMLCanvasElement
+  ctx: CanvasRenderingContext2D
+  tex: THREE.CanvasTexture
+  paid: number
+}
+
+interface Mote {
+  mesh: THREE.Mesh
+  life: number
+  vy: number
+  vx: number
+  vz: number
+}
+
+const ITEM_MAT: Record<ItemId, THREE.Material> = {
+  hay: new THREE.MeshLambertMaterial({ color: 0xf0c14a }),
+  corn: new THREE.MeshLambertMaterial({ color: 0xf2c21b }),
+  flower: new THREE.MeshLambertMaterial({ color: 0xf27caa }),
+  berry: new THREE.MeshLambertMaterial({ color: 0xc23b78 }),
+  egg: new THREE.MeshLambertMaterial({ color: 0xf6f1e6 }),
+  milk: new THREE.MeshLambertMaterial({ color: 0xf7f7f5 }),
+}
+
+const ITEM_GEO: Record<ItemId, THREE.BufferGeometry> = {
+  hay: new THREE.BoxGeometry(0.22, 0.09, 0.16),
+  corn: new THREE.CapsuleGeometry(0.07, 0.1, 3, 6),
+  flower: new THREE.SphereGeometry(0.09, 8, 6),
+  berry: new THREE.SphereGeometry(0.08, 8, 6),
+  egg: new THREE.SphereGeometry(0.08, 8, 6),
+  milk: new THREE.CylinderGeometry(0.05, 0.06, 0.16, 7),
+}
+
+export class World {
+  readonly scene = new THREE.Scene()
+  readonly camera: THREE.OrthographicCamera
+  readonly renderer: THREE.WebGLRenderer
+  private readonly sun: THREE.DirectionalLight
+  private readonly player: Rig
+  private readonly hands: Rig[]
+  private readonly customers: Rig[]
+  private readonly cashier: Rig
+  private readonly crops = new Map<string, CropView>()
+  private readonly pads: PadView[] = []
+  private readonly coinPool: THREE.Mesh[] = []
+  private readonly motes: Mote[] = []
+  private readonly eggs = new Map<string, THREE.Object3D>()
+  private readonly chickens: THREE.Group[] = []
+  private readonly cows: THREE.Group[] = []
+  private readonly coop: THREE.Group
+  private readonly pasture: THREE.Group
+  private readonly standGoods: THREE.Mesh[] = []
+  private readonly focus = new THREE.Vector3(0.15, 0, -0.2)
+  private readonly look = new THREE.Vector3()
+  private readonly camGoal = new THREE.Vector3()
+  private readonly dprCap: number
+  private standKey = ''
+  private reduced: boolean
+  private time = 0
+  private cashierHop = 0
+
+  constructor(canvas: HTMLCanvasElement) {
+    const coarse = window.matchMedia('(pointer: coarse)').matches
+    this.reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    this.dprCap = coarse ? 1.5 : 2
+    const shadow = coarse ? 512 : 1024
+
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance' })
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    this.renderer.setClearColor(SKY, 1)
+    this.renderer.shadowMap.enabled = true
+    this.renderer.shadowMap.type = THREE.PCFShadowMap
+
+    this.scene.background = new THREE.Color(SKY)
+    this.scene.fog = new THREE.Fog(SKY, 26, 52)
+
+    this.camera = new THREE.OrthographicCamera(-5, 5, 5, -5, 0.1, 80)
+    this.scene.add(new THREE.HemisphereLight(0xd7f0ff, 0x6eae4a, 0.72))
+    this.scene.add(new THREE.AmbientLight(0xfff4e4, 0.28))
+    this.sun = new THREE.DirectionalLight(0xfff1d2, 1.85)
+    this.sun.position.set(8, 16, 5)
+    this.sun.castShadow = true
+    this.sun.shadow.mapSize.set(shadow, shadow)
+    this.sun.shadow.camera.near = 1
+    this.sun.shadow.camera.far = 40
+    this.sun.shadow.camera.left = -10
+    this.sun.shadow.camera.right = 10
+    this.sun.shadow.camera.top = 10
+    this.sun.shadow.camera.bottom = -10
+    this.sun.shadow.bias = -0.0006
+    this.sun.shadow.normalBias = 0.03
+    this.scene.add(this.sun)
+    this.scene.add(this.sun.target)
+
+    this.buildGround()
+    this.buildFence()
+    this.buildTrees()
+    this.scene.add(buildStand())
+    this.scene.add(buildBoard())
+    this.scene.add(buildScarecrow())
+    this.coop = buildCoop()
+    this.scene.add(this.coop)
+    this.pasture = buildPasture()
+    this.scene.add(this.pasture)
+    this.buildCrops()
+    this.buildAnimals()
+    this.buildPads()
+    this.player = makePerson({ shirt: 0x3d8ebf, pants: 0x3a4e86, hat: 0xf0d36b, skin: 0xf0c3a0, pack: true })
+    this.scene.add(this.player.group)
+    this.hands = [0x3c9a62, 0x2f8f7b, 0x6aaa3a].map((shirt) => {
+      const rig = makePerson({ shirt, pants: 0x35543a, hat: 0xd8a24a, skin: 0xf0c3a0, pack: true, band: 0x2d6b2a })
+      rig.group.visible = false
+      this.scene.add(rig.group)
+      return rig
+    })
+    this.customers = [0xd4654a, 0x7a6bb5, 0x3aa0b8, 0xe0a15a].map((shirt) => {
+      const rig = makePerson({ shirt, pants: 0x4d4458, hat: 0xf4efe4, skin: 0xf0c3a0, pack: false })
+      rig.group.visible = false
+      this.scene.add(rig.group)
+      return rig
+    })
+    this.cashier = makePerson({
+      shirt: 0xf7f1e4,
+      pants: 0x3a4e86,
+      hat: 0xc4473a,
+      skin: 0xf0c3a0,
+      pack: false,
+      apron: 0xd4533c,
+    })
+    this.cashier.group.visible = false
+    this.scene.add(this.cashier.group)
+    this.buildCoinPool()
+    this.buildMotes()
+    this.buildStandGoods()
+    this.resize()
+  }
+
+  resize(): void {
+    const canvas = this.renderer.domElement
+    const width = canvas.clientWidth || window.innerWidth
+    const height = canvas.clientHeight || window.innerHeight
+    if (width < 2 || height < 2) return
+    const dpr = Math.min(window.devicePixelRatio || 1, this.dprCap)
+    this.renderer.setPixelRatio(dpr)
+    this.renderer.setSize(width, height, false)
+    const aspect = width / height
+    const halfW = 5.15
+    if (aspect < 1) {
+      this.camera.left = -halfW
+      this.camera.right = halfW
+      this.camera.top = halfW / aspect
+      this.camera.bottom = -halfW / aspect
+    } else {
+      this.camera.top = halfW
+      this.camera.bottom = -halfW
+      this.camera.left = -halfW * aspect
+      this.camera.right = halfW * aspect
+    }
+    this.camera.updateProjectionMatrix()
+  }
+
+  sync(state: FarmState, events: readonly SimEvent[], dt: number): void {
+    this.time += dt
+    for (const event of events) this.onEvent(state, event)
+    this.syncCrops(state, dt)
+    this.syncPads(state)
+    this.syncActors(state)
+    this.syncCoins(state)
+    this.syncStand(state)
+    this.syncAnimals(state)
+    this.coop.visible = state.plots.coop.unlocked
+    this.pasture.visible = state.plots.pasture.unlocked
+    this.cashier.group.visible = state.upgrades.cashier > 0
+    if (this.cashier.group.visible) {
+      this.cashierHop = Math.max(0, this.cashierHop - dt)
+      poseRig(this.cashier, this.time * 2, false, 0, this.reduced)
+      this.cashier.group.position.set(CASHIER_POINT.x, this.cashierHop * 0.18, CASHIER_POINT.z)
+    }
+    this.syncMotes(dt)
+    this.follow(state, dt)
+    this.renderer.render(this.scene, this.camera)
+  }
+
+  destroy(): void {
+    this.renderer.dispose()
+  }
+
+  private onEvent(state: FarmState, event: SimEvent): void {
+    if (event.type === 'harvest') {
+      const view = this.crops.get(event.cropId)
+      if (view) {
+        view.pop = 1
+        view.shown = 1.15
+      }
+      this.burst(event.x, event.z, 0xf0c14a, 4)
+    } else if (event.type === 'unlock') {
+      for (const crop of state.crops) {
+        if (crop.plot !== event.plot) continue
+        const view = this.crops.get(crop.id)
+        if (!view) continue
+        view.shown = 0.08
+        view.pop = 1
+      }
+      this.burst(event.x, event.z, 0xf0b429, 8)
+    } else if (event.type === 'buy') {
+      this.cashierHop = 1
+    } else if (event.type === 'ready') {
+      this.burst(event.x, event.z, event.item === 'egg' ? 0xf6f1e6 : 0xd7ecff, 3)
+    }
+  }
+
+  private syncCrops(state: FarmState, dt: number): void {
+    for (const crop of state.crops) {
+      const view = this.crops.get(crop.id)
+      if (!view) continue
+      const open = state.plots[crop.plot].unlocked
+      view.weeds.visible = !open
+      view.plant.visible = open
+      if (!open) continue
+      const grown = crop.growth <= 0 ? 0.08 : 0.16 + 0.84 * (1 - Math.pow(1 - Math.min(1, crop.growth), 3))
+      view.pop = Math.max(0, view.pop - dt * 3.4)
+      const follow = 1 - Math.exp(-dt * (view.pop > 0 ? 14 : 7))
+      view.shown += (grown - view.shown) * follow
+      const ripe = crop.growth >= 1 && !this.reduced ? 1 + Math.sin(this.time * 6 + view.phase) * 0.04 : 1
+      const pop = view.pop > 0 ? 1 + Math.sin(view.pop * Math.PI) * 0.38 : 1
+      const scale = Math.max(0.05, view.shown) * ripe * pop * 1.25
+      view.plant.scale.setScalar(scale)
+    }
+  }
+
+  private syncPads(state: FarmState): void {
+    for (const pad of this.pads) {
+      const id = pad.group.name as Exclude<PlotId, 'home'>
+      const plot = state.plots[id]
+      pad.group.visible = !plot.unlocked
+      if (!pad.group.visible) continue
+      const pulse = this.reduced ? 1 : 1 + Math.sin(this.time * 3 + pad.paid) * 0.07
+      pad.ring.scale.setScalar(pulse)
+      if (pad.paid !== plot.paid) {
+        pad.paid = plot.paid
+        paintPad(pad.ctx, PLOTS[id].name, plot.paid > 0 ? `${plot.paid}/${PLOTS[id].cost}` : String(PLOTS[id].cost))
+        pad.tex.needsUpdate = true
+      }
+    }
+  }
+
+  private syncActors(state: FarmState): void {
+    placeRig(this.player, state.player.x, state.player.z, state.player.yaw, state.player.walk, state.player.moving, state.player.carry, this.reduced)
+    state.helpers.forEach((helper, index) => {
+      const rig = this.hands[index]
+      if (!rig) return
+      rig.group.visible = true
+      placeRig(rig, helper.x, helper.z, helper.yaw, helper.walk, helper.moving, helper.carry, this.reduced)
+    })
+    for (let i = state.helpers.length; i < this.hands.length; i++) this.hands[i].group.visible = false
+    state.customers.forEach((customer, index) => {
+      const rig = this.customers[index]
+      if (!rig) return
+      rig.group.visible = true
+      const pace = customer.moving ? this.time * 8 + index : 0
+      placeRig(rig, customer.x, customer.z, customer.yaw, pace, customer.moving, [], this.reduced)
+    })
+    for (let i = state.customers.length; i < this.customers.length; i++) this.customers[i].group.visible = false
+  }
+
+  private syncCoins(state: FarmState): void {
+    for (let i = 0; i < this.coinPool.length; i++) {
+      const mesh = this.coinPool[i]
+      const coin = state.coinsWorld[i]
+      mesh.visible = Boolean(coin)
+      if (!coin) continue
+      const bob = coin.phase === 'sit' ? Math.sin(this.time * 3 + i) * 0.05 : 0
+      mesh.position.set(coin.x, Math.max(0.12, coin.y) + bob, coin.z)
+      mesh.rotation.x = coin.phase === 'arc' ? this.time * 8 + i : Math.PI / 2
+      mesh.rotation.y = this.time * 1.5 + i
+    }
+  }
+
+  private syncStand(state: FarmState): void {
+    const key = `${state.stand.hay},${state.stand.corn},${state.stand.flower},${state.stand.berry},${state.stand.egg},${state.stand.milk}`
+    if (key === this.standKey) return
+    this.standKey = key
+    const shown: ItemId[] = []
+    const order: ItemId[] = ['milk', 'egg', 'flower', 'berry', 'corn', 'hay']
+    for (const id of order) {
+      const count = Math.min(3, state.stand[id])
+      for (let i = 0; i < count && shown.length < this.standGoods.length; i++) shown.push(id)
+    }
+    this.standGoods.forEach((mesh, index) => {
+      const item = shown[index]
+      mesh.visible = Boolean(item)
+      if (!item) return
+      mesh.geometry = ITEM_GEO[item]
+      mesh.material = ITEM_MAT[item]
+      mesh.position.set(-0.55 + (index % 6) * 0.22, 0.92, -0.08 + Math.floor(index / 6) * 0.18)
+    })
+  }
+
+  private syncAnimals(state: FarmState): void {
+    let hen = 0
+    let cow = 0
+    for (const animal of state.animals) {
+      const open = state.plots[animal.plot].unlocked
+      if (animal.kind === 'chicken') {
+        const group = this.chickens[hen++]
+        if (!group) continue
+        group.visible = open
+        const phase = hen * 1.7
+        const bob = this.reduced ? 0 : Math.abs(Math.sin(this.time * 3.2 + phase)) * 0.035
+        group.position.set(
+          animal.x + (this.reduced ? 0 : Math.sin(this.time * 0.8 + phase) * 0.06),
+          bob,
+          animal.z,
+        )
+        const head = group.getObjectByName('head')
+        if (head && !this.reduced) head.rotation.x = Math.max(0, Math.sin(this.time * 5 + phase)) * 0.45
+        const egg = this.eggs.get(animal.id)
+        if (egg) egg.visible = open && animal.ready
+      } else {
+        const group = this.cows[cow++]
+        if (!group) continue
+        group.visible = open
+        group.position.set(animal.x, 0, animal.z)
+        group.rotation.z = this.reduced ? 0 : Math.sin(this.time * 1.3 + cow) * 0.035
+        const milk = this.eggs.get(animal.id)
+        if (milk) milk.visible = open && animal.ready
+      }
+    }
+  }
+
+  private syncMotes(dt: number): void {
+    for (const mote of this.motes) {
+      if (mote.life <= 0) continue
+      mote.life -= dt
+      mote.mesh.position.x += mote.vx * dt
+      mote.mesh.position.y += mote.vy * dt
+      mote.mesh.position.z += mote.vz * dt
+      mote.vy -= dt * 4
+      const s = Math.max(0.01, mote.life)
+      mote.mesh.scale.setScalar(s)
+      mote.mesh.visible = mote.life > 0
+    }
+  }
+
+  private burst(x: number, z: number, color: number, count: number): void {
+    let left = count
+    for (const mote of this.motes) {
+      if (left <= 0) break
+      if (mote.life > 0) continue
+      mote.life = 0.45
+      mote.mesh.visible = true
+      mote.mesh.position.set(x, 0.4, z)
+      ;(mote.mesh.material as THREE.MeshBasicMaterial).color.setHex(color)
+      const angle = Math.random() * Math.PI * 2
+      mote.vx = Math.cos(angle) * 1.4
+      mote.vz = Math.sin(angle) * 1.4
+      mote.vy = 2.2
+      left -= 1
+    }
+  }
+
+  private follow(state: FarmState, dt: number): void {
+    const blend = 1 - Math.exp(-4.5 * dt)
+    this.focus.x += (clamp(state.player.x, -2.4, 2.4) - this.focus.x) * blend
+    this.focus.z += (clamp(state.player.z, -1.4, 4.4) - this.focus.z) * blend
+    this.look.set(this.focus.x, 0.15, this.focus.z + 0.6)
+    this.camGoal.set(this.look.x - 9.4, 12.6, this.look.z - 9.4)
+    this.camera.position.lerp(this.camGoal, blend)
+    this.camera.lookAt(this.look)
+    this.sun.position.set(this.focus.x + 7, 15, this.focus.z + 4)
+    this.sun.target.position.set(this.focus.x, 0, this.focus.z)
+    this.sun.target.updateMatrixWorld()
+  }
+
+  private buildGround(): void {
+    const tex = grassTexture()
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(56, 56), new THREE.MeshLambertMaterial({ map: tex }))
+    ground.rotation.x = -Math.PI / 2
+    ground.receiveShadow = true
+    this.scene.add(ground)
+    const path = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.7, 4.4),
+      new THREE.MeshLambertMaterial({ color: 0xd7b07a }),
+    )
+    path.rotation.x = -Math.PI / 2
+    path.position.set(0, 0.025, -1.5)
+    path.receiveShadow = true
+    this.scene.add(path)
+    const road = new THREE.Mesh(
+      new THREE.PlaneGeometry(12.4, 2.4),
+      new THREE.MeshLambertMaterial({ color: 0xc6b49a }),
+    )
+    road.rotation.x = -Math.PI / 2
+    road.position.set(0, 0.02, -5.15)
+    road.receiveShadow = true
+    this.scene.add(road)
+  }
+
+  private buildFence(): void {
+    const posts: THREE.Vector3[] = []
+    const addLine = (x0: number, z0: number, x1: number, z1: number, gap = false) => {
+      const len = Math.hypot(x1 - x0, z1 - z0)
+      const steps = Math.max(1, Math.round(len / 1.35))
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps
+        const x = x0 + (x1 - x0) * t
+        const z = z0 + (z1 - z0) * t
+        if (gap && Math.abs(x) < 1.15) continue
+        posts.push(new THREE.Vector3(x, 0, z))
+      }
+    }
+    addLine(-5.7, -4.2, 5.7, -4.2, true)
+    addLine(-5.7, 7.5, 5.7, 7.5)
+    addLine(-5.7, -4.2, -5.7, 7.5)
+    addLine(5.7, -4.2, 5.7, 7.5)
+    const geo = new THREE.BoxGeometry(0.12, 0.62, 0.12)
+    geo.translate(0, 0.31, 0)
+    const mesh = new THREE.InstancedMesh(geo, lambert(0x8a5a32), posts.length)
+    mesh.castShadow = true
+    mesh.receiveShadow = true
+    const dummy = new THREE.Object3D()
+    posts.forEach((post, index) => {
+      dummy.position.copy(post)
+      dummy.updateMatrix()
+      mesh.setMatrixAt(index, dummy.matrix)
+    })
+    this.scene.add(mesh)
+  }
+
+  private buildTrees(): void {
+    const spots = [
+      [-6.5, -3.1],
+      [6.4, -2.6],
+      [6.6, 8],
+      [-6.6, 6.4],
+      [0.2, 8.5],
+      [-6.3, 1.2],
+    ]
+    for (const [x, z] of spots) this.scene.add(buildTree(x, z))
+  }
+
+  private buildCrops(): void {
+    CROPS.forEach((spot, index) => {
+      const soil = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.5, 0.08, 10), lambert(0xc9955c))
+      soil.position.set(spot.x, 0.05, spot.z)
+      soil.receiveShadow = true
+      this.scene.add(soil)
+      const plant = buildPlant(spot.kind)
+      plant.position.set(spot.x, 0.09, spot.z)
+      this.scene.add(plant)
+      const weeds = buildWeeds()
+      weeds.position.set(spot.x, 0.1, spot.z)
+      this.scene.add(weeds)
+      this.crops.set(spot.id, { plant, weeds, shown: spot.growth, pop: 0, phase: index * 0.7 })
+    })
+  }
+
+  private buildAnimals(): void {
+    for (const animal of ANIMALS) {
+      if (animal.kind === 'chicken') {
+        const hen = buildChicken()
+        hen.position.set(animal.x, 0, animal.z)
+        this.scene.add(hen)
+        this.chickens.push(hen)
+        const egg = new THREE.Mesh(ITEM_GEO.egg, ITEM_MAT.egg)
+        egg.scale.set(0.85, 1.05, 0.85)
+        egg.position.set(0.22, 0.1, 0.18)
+        egg.castShadow = true
+        egg.visible = false
+        hen.add(egg)
+        this.eggs.set(animal.id, egg)
+      } else {
+        const cow = buildCow()
+        cow.position.set(animal.x, 0, animal.z)
+        this.scene.add(cow)
+        this.cows.push(cow)
+        const bottle = new THREE.Mesh(ITEM_GEO.milk, ITEM_MAT.milk)
+        bottle.position.set(0.42, 0.2, 0.35)
+        bottle.castShadow = true
+        bottle.visible = false
+        const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.04, 6), lambert(0x3d8ebf))
+        cap.position.y = 0.09
+        bottle.add(cap)
+        cow.add(bottle)
+        this.eggs.set(animal.id, bottle)
+      }
+    }
+    const feeder = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.28, 0.42), lambert(0x8a5a32))
+    feeder.position.set(FEEDERS.coop.x, 0.16, FEEDERS.coop.z)
+    feeder.castShadow = true
+    this.scene.add(feeder)
+  }
+
+  private buildPads(): void {
+    const ids = ['corn', 'coop', 'flowers', 'berries', 'pasture'] as const
+    for (const id of ids) {
+      const spot = PADS[id]
+      const group = new THREE.Group()
+      group.name = id
+      group.position.set(spot.x, 0, spot.z)
+      const disc = new THREE.Mesh(new THREE.CircleGeometry(0.72, 20), new THREE.MeshBasicMaterial({ color: 0x16351c, transparent: true, opacity: 0.35 }))
+      disc.rotation.x = -Math.PI / 2
+      disc.position.y = 0.07
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.62, 0.07, 8, 22), new THREE.MeshBasicMaterial({ color: 0xb6ff6a }))
+      ring.rotation.x = -Math.PI / 2
+      ring.position.y = 0.1
+      const canvas = document.createElement('canvas')
+      canvas.width = 256
+      canvas.height = 128
+      const ctx = canvas.getContext('2d')
+      if (!ctx) continue
+      const tex = new THREE.CanvasTexture(canvas)
+      tex.colorSpace = THREE.SRGBColorSpace
+      paintPad(ctx, PLOTS[id].name, String(PLOTS[id].cost))
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
+      sprite.position.y = 1.15
+      sprite.scale.set(1.7, 0.85, 1)
+      group.add(disc, ring, sprite)
+      this.scene.add(group)
+      this.pads.push({ group, ring, canvas, ctx, tex, paid: 0 })
+    }
+  }
+
+  private buildCoinPool(): void {
+    const geo = new THREE.CylinderGeometry(0.2, 0.2, 0.06, 12)
+    const mat = new THREE.MeshBasicMaterial({ color: 0xf0b429 })
+    for (let i = 0; i < 56; i++) {
+      const mesh = new THREE.Mesh(geo, mat)
+      mesh.visible = false
+      mesh.castShadow = false
+      this.scene.add(mesh)
+      this.coinPool.push(mesh)
+    }
+  }
+
+  private buildMotes(): void {
+    const geo = new THREE.SphereGeometry(0.08, 6, 5)
+    for (let i = 0; i < 16; i++) {
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xf0c14a }))
+      mesh.visible = false
+      this.scene.add(mesh)
+      this.motes.push({ mesh, life: 0, vy: 0, vx: 0, vz: 0 })
+    }
+  }
+
+  private buildStandGoods(): void {
+    const stand = this.scene.children.find((child) => child.name === 'stand')
+    if (!stand) return
+    for (let i = 0; i < 12; i++) {
+      const mesh = new THREE.Mesh(ITEM_GEO.hay, ITEM_MAT.hay)
+      mesh.visible = false
+      mesh.castShadow = true
+      stand.add(mesh)
+      this.standGoods.push(mesh)
+    }
+  }
+}
+
+function placeRig(
+  rig: Rig,
+  x: number,
+  z: number,
+  yaw: number,
+  walk: number,
+  moving: boolean,
+  carry: readonly ItemId[],
+  reduced: boolean,
+): void {
+  rig.group.position.set(x, 0, z)
+  poseRig(rig, walk, moving, yaw, reduced)
+  const key = carry.join(',')
+  if (key === rig.key) return
+  rig.key = key
+  const start = Math.max(0, carry.length - rig.items.length)
+  rig.items.forEach((mesh, index) => {
+    const item = carry[start + index]
+    mesh.visible = Boolean(item)
+    if (!item) return
+    mesh.geometry = ITEM_GEO[item]
+    mesh.material = ITEM_MAT[item]
+    const gap = carry.length > 12 ? 0.055 : carry.length > 6 ? 0.085 : 0.12
+    mesh.position.set((index % 2) * 0.03, index * gap, 0)
+    mesh.rotation.y = index * 0.45
+    mesh.scale.set(item === 'egg' ? 1.3 : 1.7, item === 'egg' ? 1.6 : 1.7, item === 'milk' ? 1.4 : 1.7)
+  })
+}
+
+function poseRig(rig: Rig, walk: number, moving: boolean, yaw: number, reduced: boolean): void {
+  rig.group.rotation.y = yaw
+  const swing = moving && !reduced ? Math.sin(walk) : 0
+  rig.legL.rotation.x = swing * 0.7
+  rig.legR.rotation.x = -swing * 0.7
+  rig.armL.rotation.x = -swing * 0.45
+  rig.armR.rotation.x = swing * 0.45
+  rig.bob.position.y = moving && !reduced ? Math.abs(Math.sin(walk * 2)) * 0.055 : 0
+}
+
+function makePerson(opts: {
+  shirt: number
+  pants: number
+  hat: number
+  skin: number
+  pack: boolean
+  apron?: number
+  band?: number
+}): Rig {
+  const group = new THREE.Group()
+  const bob = new THREE.Group()
+  group.add(bob)
+  const legGeo = new THREE.BoxGeometry(0.14, 0.36, 0.14)
+  legGeo.translate(0, -0.18, 0)
+  const legL = new THREE.Mesh(legGeo, lambert(opts.pants))
+  const legR = new THREE.Mesh(legGeo, lambert(opts.pants))
+  legL.position.set(-0.09, 0.4, 0)
+  legR.position.set(0.09, 0.4, 0)
+  legL.castShadow = legR.castShadow = true
+  const bootGeo = new THREE.BoxGeometry(0.15, 0.08, 0.2)
+  const bootL = new THREE.Mesh(bootGeo, lambert(0x5a3a28))
+  const bootR = new THREE.Mesh(bootGeo, lambert(0x5a3a28))
+  bootL.position.set(0, -0.34, 0.03)
+  bootR.position.copy(bootL.position)
+  legL.add(bootL)
+  legR.add(bootR)
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.38, 0.24), lambert(opts.shirt))
+  torso.position.y = 0.66
+  torso.castShadow = true
+  const armGeo = new THREE.BoxGeometry(0.1, 0.32, 0.1)
+  armGeo.translate(0, -0.14, 0)
+  const armL = new THREE.Mesh(armGeo, lambert(opts.shirt))
+  const armR = new THREE.Mesh(armGeo, lambert(opts.shirt))
+  armL.position.set(-0.26, 0.78, 0)
+  armR.position.set(0.26, 0.78, 0)
+  armL.castShadow = armR.castShadow = true
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 12, 10), lambert(opts.skin))
+  head.position.y = 1.05
+  head.castShadow = true
+  const eyeGeo = new THREE.SphereGeometry(0.035, 6, 5)
+  const eyeMat = new THREE.MeshBasicMaterial({ color: 0x24180f })
+  const eyeL = new THREE.Mesh(eyeGeo, eyeMat)
+  const eyeR = new THREE.Mesh(eyeGeo, eyeMat)
+  eyeL.position.set(-0.07, 0.03, 0.17)
+  eyeR.position.set(0.07, 0.03, 0.17)
+  head.add(eyeL, eyeR)
+  const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.04, 12), lambert(opts.hat))
+  brim.position.y = 0.16
+  const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.16, 10), lambert(opts.hat))
+  crown.position.y = 0.24
+  head.add(brim, crown)
+  if (opts.band) {
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.165, 0.165, 0.04, 10), lambert(opts.band))
+    band.position.y = 0.18
+    head.add(band)
+  }
+  bob.add(legL, legR, torso, armL, armR, head)
+  if (opts.apron) {
+    const apron = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.28, 0.06), lambert(opts.apron))
+    apron.position.set(0, 0.58, 0.14)
+    bob.add(apron)
+  }
+  const stack = new THREE.Group()
+  stack.position.set(0.02, 1.28, -0.12)
+  const satchel = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.16, 0.16), lambert(0x8a5a32))
+  if (opts.pack) stack.add(satchel)
+  const items: THREE.Mesh[] = []
+  const pool = opts.pack ? 16 : 0
+  for (let i = 0; i < pool; i++) {
+    const mesh = new THREE.Mesh(ITEM_GEO.hay, ITEM_MAT.hay)
+    mesh.castShadow = true
+    mesh.visible = false
+    stack.add(mesh)
+    items.push(mesh)
+  }
+  bob.add(stack)
+  const shadow = new THREE.Mesh(
+    new THREE.CircleGeometry(0.32, 12),
+    new THREE.MeshBasicMaterial({ color: 0x1c2a14, transparent: true, opacity: 0.18, depthWrite: false }),
+  )
+  shadow.rotation.x = -Math.PI / 2
+  shadow.position.y = 0.03
+  group.add(shadow)
+  return { group, bob, legL, legR, armL, armR, stack, items, key: '' }
+}
+
+function buildPlant(kind: string): THREE.Group {
+  const group = new THREE.Group()
+  if (kind === 'hay') {
+    for (let i = 0; i < 5; i++) {
+      const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.82, 0.07), lambert(i % 2 ? 0xf6d34d : 0xe6a820))
+      stalk.position.set((i - 2) * 0.09, 0.41, (i % 2) * 0.05)
+      stalk.rotation.z = (i - 2) * 0.14
+      stalk.castShadow = true
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.07, 6, 5), lambert(0xffe08a))
+      head.position.y = 0.4
+      stalk.add(head)
+      group.add(stalk)
+    }
+  } else if (kind === 'corn') {
+    const stalk = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.7, 6), lambert(0x3f8f3a))
+    stalk.position.y = 0.35
+    stalk.castShadow = true
+    const cob = new THREE.Mesh(new THREE.CapsuleGeometry(0.07, 0.12, 3, 6), lambert(0xf2c21b))
+    cob.rotation.z = 0.8
+    cob.position.set(0.1, 0.32, 0.06)
+    const leaf = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.06, 0.1), lambert(0x2f6d2c))
+    leaf.position.set(0.05, 0.48, 0)
+    leaf.rotation.z = 0.4
+    group.add(stalk, cob, leaf)
+  } else if (kind === 'flower') {
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.04, 0.42, 5), lambert(0x3f8f3a))
+    stem.position.y = 0.21
+    const colors = [0xf27caa, 0xf2d56b, 0xc98bf0, 0xf27caa]
+    const bloom = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 6), lambert(colors[Math.floor(Math.random() * colors.length)]))
+    bloom.position.y = 0.46
+    const center = new THREE.Mesh(new THREE.SphereGeometry(0.05, 6, 5), lambert(0xf0b429))
+    center.position.set(0, 0.46, 0.08)
+    group.add(stem, bloom, center)
+  } else {
+    const bush = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), lambert(0x3c8c3a))
+    bush.position.y = 0.24
+    bush.scale.y = 0.8
+    bush.castShadow = true
+    group.add(bush)
+    for (let i = 0; i < 4; i++) {
+      const berry = new THREE.Mesh(new THREE.SphereGeometry(0.05, 6, 5), lambert(0xc23b78))
+      berry.position.set(Math.cos(i) * 0.12, 0.28 + (i % 2) * 0.06, Math.sin(i) * 0.12)
+      group.add(berry)
+    }
+  }
+  return group
+}
+
+function buildWeeds(): THREE.Group {
+  const group = new THREE.Group()
+  for (let i = 0; i < 3; i++) {
+    const blade = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.22, 4), lambert(0x5a8f3c))
+    blade.position.set((i - 1) * 0.12, 0.1, 0)
+    group.add(blade)
+  }
+  return group
+}
+
+function buildStand(): THREE.Group {
+  const group = new THREE.Group()
+  group.name = 'stand'
+  group.position.set(STAND_BODY.x, 0, STAND_BODY.z)
+  const counter = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.7, 0.7), lambert(0xa56b3c))
+  counter.position.y = 0.5
+  counter.castShadow = true
+  counter.receiveShadow = true
+  const top = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.08, 0.82), lambert(0xc9854a))
+  top.position.y = 0.88
+  const cloth = stripedAwning()
+  cloth.position.set(0, 1.45, 0)
+  const postGeo = new THREE.BoxGeometry(0.08, 0.7, 0.08)
+  for (const x of [-0.8, 0.8]) {
+    const post = new THREE.Mesh(postGeo, lambert(0x7a4a28))
+    post.position.set(x, 1.2, -0.28)
+    post.castShadow = true
+    group.add(post)
+  }
+  const sign = signBoard('PluckAndPocket')
+  sign.position.set(0, 1.15, 0.42)
+  group.add(counter, top, cloth, sign)
+  return group
+}
+
+function buildBoard(): THREE.Group {
+  const group = new THREE.Group()
+  group.position.set(BOARD.x, 0, BOARD.z)
+  const post = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.9, 0.1), lambert(0x7a4a28))
+  post.position.y = 0.45
+  post.castShadow = true
+  const board = signBoard('Upgrades')
+  board.position.y = 1.05
+  group.add(post, board)
+  return group
+}
+
+function buildScarecrow(): THREE.Group {
+  const group = new THREE.Group()
+  group.position.set(SCARECROW.x, 0, SCARECROW.z)
+  const post = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.1, 0.08), lambert(0x8a5a32))
+  post.position.y = 0.55
+  const arms = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.07, 0.07), lambert(0x8a5a32))
+  arms.position.y = 0.85
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 6), lambert(0xf0c3a0))
+  head.position.y = 1.15
+  const hat = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.12, 8), lambert(0xf0d36b))
+  hat.position.y = 1.28
+  group.add(post, arms, head, hat)
+  return group
+}
+
+function buildCoop(): THREE.Group {
+  const group = new THREE.Group()
+  group.position.set(COOP_BODY.x, 0, COOP_BODY.z)
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.05, 1.2), lambert(0xf4efe4))
+  body.position.y = 0.62
+  body.castShadow = true
+  body.receiveShadow = true
+  const roof = new THREE.Mesh(new THREE.ConeGeometry(1.15, 0.55, 4), lambert(0xc4473a))
+  roof.position.y = 1.35
+  roof.rotation.y = Math.PI / 4
+  roof.castShadow = true
+  const door = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.5, 0.06), lambert(0x7a4a28))
+  door.position.set(0, 0.32, 0.6)
+  group.add(body, roof, door)
+  return group
+}
+
+function buildPasture(): THREE.Group {
+  const group = new THREE.Group()
+  const trough = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.28, 0.4), lambert(0x8aa4b0))
+  trough.position.set(FEEDERS.pasture.x, 0.16, FEEDERS.pasture.z)
+  trough.castShadow = true
+  group.add(trough)
+  return group
+}
+
+function buildChicken(): THREE.Group {
+  const group = new THREE.Group()
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.18, 10, 8), lambert(0xf7f4ee))
+  body.scale.set(1, 0.85, 1.25)
+  body.position.y = 0.24
+  body.castShadow = true
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 6), lambert(0xf7f4ee))
+  head.name = 'head'
+  head.position.set(0, 0.4, 0.12)
+  const comb = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.08, 0.06), lambert(0xd23b3b))
+  comb.position.y = 0.1
+  const beak = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.08, 4), lambert(0xf0a030))
+  beak.rotation.x = Math.PI / 2
+  beak.position.set(0, 0, 0.1)
+  const eye = new THREE.Mesh(new THREE.SphereGeometry(0.018, 5, 4), new THREE.MeshBasicMaterial({ color: 0x24180f }))
+  eye.position.set(0.04, 0.02, 0.08)
+  head.add(comb, beak, eye)
+  group.add(body, head)
+  return group
+}
+
+function buildCow(): THREE.Group {
+  const group = new THREE.Group()
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.42, 0.38), lambert(0xf4f1ea))
+  body.position.y = 0.48
+  body.castShadow = true
+  const spot = new THREE.Mesh(new THREE.SphereGeometry(0.1, 6, 5), lambert(0x2b2b2b))
+  spot.position.set(0.1, 0.08, 0.16)
+  body.add(spot)
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.24, 0.22), lambert(0xf4f1ea))
+  head.position.set(0.42, 0.08, 0)
+  const snout = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.1, 0.16), lambert(0xf0c3a0))
+  snout.position.set(0.18, -0.04, 0)
+  head.add(snout)
+  body.add(head)
+  const legGeo = new THREE.BoxGeometry(0.1, 0.28, 0.1)
+  for (const [x, z] of [[-0.22, -0.1], [0.18, -0.1], [-0.22, 0.1], [0.18, 0.1]] as const) {
+    const leg = new THREE.Mesh(legGeo, lambert(0xf4f1ea))
+    leg.position.set(x, 0.16, z)
+    group.add(leg)
+  }
+  group.add(body)
+  return group
+}
+
+function buildTree(x: number, z: number): THREE.Group {
+  const group = new THREE.Group()
+  group.position.set(x, 0, z)
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.7, 6), lambert(0x7a4a28))
+  trunk.position.y = 0.35
+  const puff = new THREE.Mesh(new THREE.SphereGeometry(0.55, 10, 8), lambert(0x3f8f3a))
+  puff.position.y = 1.05
+  puff.castShadow = true
+  group.add(trunk, puff)
+  return group
+}
+
+const MATS = new Map<number, THREE.MeshLambertMaterial>()
+
+function lambert(color: number): THREE.MeshLambertMaterial {
+  let mat = MATS.get(color)
+  if (!mat) {
+    mat = new THREE.MeshLambertMaterial({ color })
+    MATS.set(color, mat)
+  }
+  return mat
+}
+
+function grassTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas')
+  canvas.width = 256
+  canvas.height = 256
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return new THREE.CanvasTexture(canvas)
+  ctx.fillStyle = '#67a83f'
+  ctx.fillRect(0, 0, 256, 256)
+  for (let i = 0; i < 160; i++) {
+    ctx.fillStyle = i % 2 === 0 ? '#78b84e' : '#5b9736'
+    ctx.beginPath()
+    ctx.ellipse(Math.random() * 256, Math.random() * 256, 6 + Math.random() * 16, 3 + Math.random() * 7, Math.random(), 0, Math.PI * 2)
+    ctx.fill()
+  }
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.wrapS = THREE.RepeatWrapping
+  tex.wrapT = THREE.RepeatWrapping
+  tex.repeat.set(8, 8)
+  tex.anisotropy = 4
+  return tex
+}
+
+function stripedAwning(): THREE.Mesh {
+  const canvas = document.createElement('canvas')
+  canvas.width = 128
+  canvas.height = 32
+  const ctx = canvas.getContext('2d')
+  if (ctx) {
+    for (let x = 0; x < 128; x += 16) {
+      ctx.fillStyle = (x / 16) % 2 === 0 ? '#e25b4a' : '#fff8ee'
+      ctx.fillRect(x, 0, 16, 32)
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.08, 0.9), new THREE.MeshLambertMaterial({ map: tex }))
+  mesh.castShadow = true
+  return mesh
+}
+
+function signBoard(text: string): THREE.Mesh {
+  const canvas = document.createElement('canvas')
+  canvas.width = 512
+  canvas.height = 160
+  const ctx = canvas.getContext('2d')
+  if (ctx) {
+    ctx.fillStyle = '#fff8ee'
+    ctx.fillRect(0, 0, 512, 160)
+    ctx.strokeStyle = '#7a4a28'
+    ctx.lineWidth = 12
+    ctx.strokeRect(8, 8, 496, 144)
+    ctx.fillStyle = '#243022'
+    ctx.font = '700 64px sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(text, 256, 84)
+  }
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.4, 0.06), new THREE.MeshLambertMaterial({ map: tex }))
+  mesh.castShadow = true
+  return mesh
+}
+
+function paintPad(ctx: CanvasRenderingContext2D, title: string, sub: string): void {
+  ctx.clearRect(0, 0, 256, 128)
+  ctx.fillStyle = 'rgba(255,248,236,0.94)'
+  roundRect(ctx, 8, 18, 240, 96, 28)
+  ctx.fill()
+  ctx.fillStyle = '#245024'
+  ctx.textAlign = 'center'
+  ctx.font = '700 28px sans-serif'
+  ctx.fillText(title, 128, 58)
+  ctx.fillStyle = '#8a5a12'
+  ctx.font = '700 30px sans-serif'
+  ctx.fillText(sub, 128, 96)
+}
+
+function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  ctx.beginPath()
+  ctx.moveTo(x + r, y)
+  ctx.arcTo(x + w, y, x + w, y + h, r)
+  ctx.arcTo(x + w, y + h, x, y + h, r)
+  ctx.arcTo(x, y + h, x, y, r)
+  ctx.arcTo(x, y, x + w, y, r)
+  ctx.closePath()
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v))
+}

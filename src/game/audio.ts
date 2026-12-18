@@ -1,0 +1,106 @@
+/** Short synthesized cues. The context is created on the first gesture. */
+export class Sfx {
+  muted = false
+  private armed = false
+  private ctx: AudioContext | null = null
+  private coinCombo = 0
+  private coinAt = 0
+  private last: Record<string, number> = {}
+
+  unlock(): void {
+    this.armed = true
+    const ctx = this.context()
+    if (ctx && ctx.state === 'suspended') void ctx.resume()
+  }
+
+  harvest(): void {
+    if (!this.allow('harvest', 0.05)) return
+    this.tone(720, 0.07, 'triangle', 0.04)
+    this.tone(980, 0.05, 'sine', 0.02, 0.02)
+  }
+
+  stock(): void {
+    if (!this.allow('stock', 0.06)) return
+    this.tone(280, 0.06, 'sine', 0.035)
+  }
+
+  feed(): void {
+    if (!this.allow('feed', 0.08)) return
+    this.tone(210, 0.08, 'triangle', 0.04)
+  }
+
+  coin(): void {
+    if (this.muted) return
+    const ctx = this.context()
+    if (!ctx) return
+    const now = ctx.currentTime
+    if (now - this.coinAt > 0.35) this.coinCombo = 0
+    this.coinAt = now
+    this.coinCombo = Math.min(8, this.coinCombo + 1)
+    if (this.coinCombo > 1 && now - (this.last.coin ?? 0) < 0.045) return
+    this.last.coin = now
+    const freq = 760 + this.coinCombo * 55
+    this.tone(freq, 0.07, 'sine', 0.03)
+  }
+
+  ready(): void {
+    this.tone(520, 0.06, 'square', 0.02)
+    this.tone(740, 0.08, 'triangle', 0.03, 0.05)
+  }
+
+  buy(): void {
+    if (!this.allow('buy', 0.12)) return
+    this.tone(640, 0.08, 'triangle', 0.035)
+  }
+
+  unlockPlot(): void {
+    ;[523, 659, 784, 1046].forEach((freq, index) => this.tone(freq, 0.16, 'triangle', 0.04, index * 0.07))
+  }
+
+  upgrade(): void {
+    this.tone(494, 0.08, 'triangle', 0.035)
+    this.tone(740, 0.1, 'sine', 0.03, 0.06)
+  }
+
+  private allow(name: string, gap: number): boolean {
+    if (this.muted) return false
+    const ctx = this.context()
+    if (!ctx) return false
+    const now = ctx.currentTime
+    if (now - (this.last[name] ?? 0) < gap) return false
+    this.last[name] = now
+    return true
+  }
+
+  private context(): AudioContext | null {
+    if (!this.armed) return null
+    if (this.ctx) return this.ctx
+    const Ctx =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!Ctx) return null
+    try {
+      this.ctx = new Ctx()
+    } catch {
+      return null
+    }
+    return this.ctx
+  }
+
+  private tone(freq: number, dur: number, type: OscillatorType, gain: number, delay = 0): void {
+    if (this.muted) return
+    const ctx = this.context()
+    if (!ctx) return
+    const start = ctx.currentTime + delay
+    const osc = ctx.createOscillator()
+    const amp = ctx.createGain()
+    osc.type = type
+    osc.frequency.setValueAtTime(freq, start)
+    amp.gain.setValueAtTime(gain, start)
+    amp.gain.exponentialRampToValueAtTime(0.0001, start + dur)
+    osc.connect(amp)
+    amp.connect(ctx.destination)
+    osc.start(start)
+    osc.stop(start + dur + 0.02)
+  }
+}

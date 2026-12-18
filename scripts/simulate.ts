@@ -1,0 +1,622 @@
+import {
+  BOOT_SPEEDS,
+  CASHIER_SPAWN,
+  FEED_NEED,
+  GROW_SECONDS,
+  HAND_INTERVALS,
+  HUSTLE_MULT,
+  PLOTS,
+  POCKET_CAPS,
+  PRODUCE_SECONDS,
+  REACH_RADII,
+  SELL,
+  SELL_PRIORITY,
+  STAND_CAPS,
+  acceptsFeed,
+  buyBlock,
+  carryCap,
+  harvestInterval,
+  harvestRadius,
+  maxLevel,
+  moveSpeed,
+  standCap,
+  upgradeCosts,
+} from '../src/game/economy'
+import { BOUNDS, FEEDERS, PADS, STAND_POINT } from '../src/game/layout'
+import { FarmSim, TUNE, coinValueSum, syncHelpers, wealth, type FarmState } from '../src/game/sim'
+import { SAVE_KEY, type StorageLike, clearState, fromSave, loadState, toSave, writeState } from '../src/game/storage'
+import { UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
+
+let failures = 0
+let passed = 0
+
+function check(cond: boolean, message: string): void {
+  if (cond) {
+    passed += 1
+    return
+  }
+  failures += 1
+  console.error(`FAIL ${message}`)
+}
+
+function memory(): StorageLike {
+  const box = new Map<string, string>()
+  return {
+    getItem: (key) => box.get(key) ?? null,
+    setItem: (key, value) => {
+      box.set(key, value)
+    },
+    removeItem: (key) => {
+      box.delete(key)
+    },
+  }
+}
+
+function steps(sim: FarmSim, seconds: number, ix = 0, iz = 0, dt = 0.05): void {
+  const n = Math.round(seconds / dt)
+  for (let i = 0; i < n; i++) sim.tick(dt, ix, iz)
+}
+
+function ripeHay(sim: FarmSim): FarmState['crops'][number] {
+  const crop = sim.state.crops.find((entry) => entry.kind === 'hay')
+  if (!crop) throw new Error('missing hay')
+  return crop
+}
+
+function economyLocks(): void {
+  check(SELL.hay === 3 && SELL.corn === 5 && SELL.flower === 8, 'crop prices')
+  check(SELL.berry === 6 && SELL.egg === 10 && SELL.milk === 16, 'goods prices')
+  check(GROW_SECONDS.hay === 4 && GROW_SECONDS.corn === 6.5, 'grow times')
+  check(GROW_SECONDS.flower === 8 && GROW_SECONDS.berry === 5.5, 'flower and berry times')
+  check(PRODUCE_SECONDS.chicken === 6 && PRODUCE_SECONDS.cow === 9, 'animal times')
+  check(FEED_NEED.chicken === 1 && FEED_NEED.cow === 2, 'feed needs')
+  check(PLOTS.corn.cost === 36 && PLOTS.coop.cost === 80 && PLOTS.flowers.cost === 140, 'early plot costs')
+  check(PLOTS.berries.cost === 240 && PLOTS.pasture.cost === 420 && PLOTS.home.cost === 0, 'later plot costs')
+  check(POCKET_CAPS[0] === 5 && POCKET_CAPS[POCKET_CAPS.length - 1] === 30, 'pocket caps')
+  check(BOOT_SPEEDS[0] === 3.5 && HAND_INTERVALS[0] === 0.22 && REACH_RADII[0] === 0.95, 'base skills')
+  check(STAND_CAPS[0] === 12 && CASHIER_SPAWN[0] === 2.05, 'base stand')
+  check(HUSTLE_MULT[0] === 1, 'base hustle')
+  let priced = Infinity
+  for (const id of SELL_PRIORITY) {
+    check(SELL[id] <= priced, `${id} stays in price order`)
+    priced = SELL[id]
+  }
+  for (const id of UPGRADE_IDS) {
+    check(upgradeCosts(id).length === maxLevel(id), `${id} cost steps match max level`)
+  }
+  check(acceptsFeed('chicken', 'hay') && acceptsFeed('chicken', 'corn'), 'chickens eat hay and corn')
+  check(!acceptsFeed('chicken', 'flower') && !acceptsFeed('chicken', 'egg'), 'chickens ignore goods')
+  check(acceptsFeed('cow', 'hay') && !acceptsFeed('cow', 'corn'), 'cows eat hay only')
+}
+
+function freshFarm(): void {
+  const sim = new FarmSim()
+  check(sim.state.plots.home.unlocked, 'home starts open')
+  check(!sim.state.plots.corn.unlocked && sim.state.plots.corn.paid === 0, 'corn starts locked')
+  check(sim.state.coins === 0, 'bank starts empty')
+  check(coinValueSum(sim.state) === 4, 'four loose coins in the yard')
+  check(carryCap(sim.state.upgrades) === 5, 'starting pockets')
+  check(sim.state.crops.filter((crop) => crop.kind === 'hay').length === 4, 'four hay')
+  check(sim.state.animals.filter((animal) => animal.kind === 'chicken').length === 3, 'three chickens')
+  check(sim.state.animals.filter((animal) => animal.kind === 'cow').length === 2, 'two cows')
+  check(sim.state.muted === false && sim.state.helpers.length === 0, 'sound on, no helpers yet')
+  const ripe = sim.state.crops.find((crop) => crop.kind === 'hay' && crop.growth >= 1)
+  check(Boolean(ripe), 'one hay patch is ready to pluck')
+}
+
+function growth(): void {
+  const sim = new FarmSim()
+  const corn = sim.state.crops.find((crop) => crop.kind === 'corn')
+  if (!corn) throw new Error('missing corn')
+  const before = corn.growth
+  sim.tick(3, 0, 0)
+  check(corn.growth === before, 'locked corn does not grow')
+
+  const hay = ripeHay(sim)
+  hay.growth = 0
+  sim.placePlayer(20, 20)
+  sim.tick(3.99, 0, 0)
+  check(hay.growth < 1, 'hay is not ripe a tick early')
+  sim.tick(0.01, 0, 0)
+  check(hay.growth === 1, 'hay ripens at 4 seconds')
+}
+
+function harvesting(): void {
+  const sim = new FarmSim()
+  const crop = ripeHay(sim)
+  crop.growth = 1
+  sim.placePlayer(crop.x + 2.4, crop.z)
+  sim.tick(0.05, 0, 0)
+  check(sim.state.player.carry.length === 0 && crop.growth === 1, 'reach does not cross the radius')
+
+  sim.placePlayer(crop.x, crop.z)
+  sim.tick(0.05, 0, 0)
+  check(sim.state.player.carry[0] === 'hay' && crop.growth === 0, 'standing on hay plucks it')
+  check(sim.state.stats.harvested === 1, 'harvest stat')
+
+  const other = sim.state.crops.find((entry) => entry.kind === 'hay' && entry.id !== crop.id)
+  if (!other) throw new Error('missing second hay')
+  other.growth = 1
+  sim.state.player.carry = ['hay', 'hay', 'hay', 'hay', 'hay']
+  sim.placePlayer(other.x, other.z)
+  sim.state.player.cooldown = 0
+  sim.tick(0.05, 0, 0)
+  check(other.growth === 1 && sim.state.player.carry.length === 5, 'full pockets leave the crop')
+
+  const pair = sim.state.crops.filter((entry) => entry.kind === 'hay').slice(0, 2)
+  pair[0].growth = 1
+  pair[1].growth = 1
+  sim.state.player.carry = []
+  sim.state.player.cooldown = 0
+  sim.placePlayer((pair[0].x + pair[1].x) / 2, pair[0].z)
+  sim.tick(0.05, 0, 0)
+  const taken = pair.filter((entry) => entry.growth < 1).length
+  check(taken === 1, 'one pluck per cooldown')
+  sim.tick(0.05, 0, 0)
+  check(pair.filter((entry) => entry.growth < 1).length === 1, 'cooldown holds the second pluck')
+  sim.tick(harvestInterval(sim.state.upgrades), 0, 0)
+  check(pair.filter((entry) => entry.growth < 1).length === 2, 'the next pluck lands after the interval')
+}
+
+function stockingAndSales(): void {
+  const sim = new FarmSim()
+  sim.placePlayer(STAND_POINT.x, STAND_POINT.z)
+  sim.state.player.carry = ['hay', 'egg']
+  sim.tick(0.05, 0, 0)
+  check(sim.state.player.carry.length === 1 && sim.state.stand.egg === 1, 'the top of the stack stocks first')
+  sim.state.player.cooldown = 0
+  sim.tick(0.05, 0, 0)
+  check(sim.state.stand.hay === 1 && sim.state.player.carry.length === 0, 'the rest of the stack follows')
+
+  sim.state.stand = { hay: 0, corn: 0, flower: 0, berry: 0, egg: 0, milk: 0 }
+  sim.state.upgrades.cashier = 0
+  for (let i = 0; i < standCap(sim.state.upgrades); i++) sim.state.stand.hay += 1
+  sim.state.player.carry = ['corn']
+  sim.state.player.cooldown = 0
+  sim.tick(0.05, 0, 0)
+  check(sim.state.player.carry[0] === 'corn' && sim.state.stand.hay === 12, 'a full stand refuses more goods')
+
+  sim.state.stand = { hay: 4, corn: 0, flower: 0, berry: 0, egg: 1, milk: 0 }
+  sim.state.customers = []
+  sim.state.customerTimer = 0
+  sim.placePlayer(0, 6)
+  let soldEgg = false
+  for (let i = 0; i < 240 && !soldEgg; i++) {
+    const hay = sim.state.stand.hay
+    const eggs = sim.state.stand.egg
+    const purse = coinValueSum(sim.state)
+    sim.tick(0.05, 0, 0)
+    if (sim.state.stand.egg < eggs) {
+      check(sim.state.stand.hay === hay, 'the customer buys the priciest good')
+      check(coinValueSum(sim.state) - purse === SELL.egg, 'spilled coins sum to the price')
+      soldEgg = true
+    }
+  }
+  check(soldEgg, 'a customer reached the stand')
+  check(sim.state.stats.sold === 1, 'sale counted')
+
+  sim.state.stand = { hay: 0, corn: 0, flower: 0, berry: 0, egg: 0, milk: 0 }
+  sim.state.customers = []
+  sim.state.customerTimer = 30
+  const pile = coinValueSum(sim.state)
+  const bank = sim.state.coins
+  const target = sim.state.coinsWorld[0]
+  sim.placePlayer(target?.x ?? 0, target?.z ?? 0)
+  sim.tick(0.12, 1, 0)
+  steps(sim, 4)
+  check(sim.state.coins >= bank + pile, 'coins magnetize into the pocket')
+  check(coinValueSum(sim.state) === 0, 'the yard is clear after the vacuum')
+}
+
+function animals(): void {
+  const sim = new FarmSim()
+  sim.state.plots.coop.unlocked = true
+  const hen = sim.state.animals.find((animal) => animal.kind === 'chicken')
+  if (!hen) throw new Error('missing hen')
+  sim.placePlayer(FEEDERS.coop.x, FEEDERS.coop.z)
+  sim.state.player.carry = ['flower']
+  sim.tick(0.2, 0, 0)
+  check(hen.feed === 0 && sim.state.player.carry[0] === 'flower', 'flowers do not feed chickens')
+
+  sim.state.player.carry = ['corn']
+  sim.state.player.cooldown = 0
+  sim.tick(0.2, 0, 0)
+  check(hen.feed === 1 && sim.state.player.carry.length === 0, 'corn feeds a chicken')
+  steps(sim, PRODUCE_SECONDS.chicken + 0.2)
+  check(hen.ready && hen.feed === 0, 'the chicken lays after it is fed')
+
+  sim.placePlayer(hen.x, hen.z)
+  sim.state.player.cooldown = 0
+  sim.tick(0.05, 0, 0)
+  check(sim.state.player.carry[0] === 'egg' && !hen.ready, 'the egg is picked up')
+
+  sim.state.plots.pasture.unlocked = true
+  const cows = sim.state.animals.filter((animal) => animal.kind === 'cow')
+  const cow = cows[0]
+  if (!cow || !cows[1]) throw new Error('missing cow')
+  cows[1].ready = true
+  sim.placePlayer(FEEDERS.pasture.x, FEEDERS.pasture.z)
+  sim.state.player.carry = ['corn']
+  sim.state.player.cooldown = 0
+  sim.tick(0.2, 0, 0)
+  check(cow.feed === 0, 'corn does not feed cows')
+  sim.state.player.carry = ['hay']
+  sim.state.player.cooldown = 0
+  sim.tick(0.2, 0, 0)
+  check(cow.feed === 1 && cow.timer === 0, 'one hay is not a meal')
+  steps(sim, 2)
+  check(cow.timer === 0 && !cow.ready, 'the cow waits for a second hay')
+  sim.state.player.carry = ['hay']
+  sim.state.player.cooldown = 0
+  sim.tick(0.2, 0, 0)
+  check(cow.feed === 2, 'two hay start the milk')
+  steps(sim, PRODUCE_SECONDS.cow + 0.2)
+  check(cow.ready, 'milk is ready')
+  sim.placePlayer(cow.x, cow.z)
+  sim.state.player.cooldown = 0
+  sim.tick(0.05, 0, 0)
+  check(sim.state.player.carry.includes('milk'), 'milk is collected')
+}
+
+function padsAndUpgrades(): void {
+  const sim = new FarmSim()
+  sim.state.coins = 10
+  sim.placePlayer(PADS.corn.x, PADS.corn.z)
+  sim.tick(1, 0, 0)
+  check(sim.state.coins === 0 && sim.state.plots.corn.paid === 10, 'a pad takes only the coins you have')
+  check(!sim.state.plots.corn.unlocked, 'a partial pad stays locked')
+  sim.state.coins = 100
+  sim.tick(2, 0, 0)
+  check(sim.state.plots.corn.unlocked, 'the pad opens when it is paid')
+  check(sim.state.plots.corn.paid === PLOTS.corn.cost, 'paid clamps to the cost')
+  check(sim.state.coins === 100 - (PLOTS.corn.cost - 10), 'the pad does not overspend')
+  const corn = sim.state.crops.find((crop) => crop.kind === 'corn')
+  if (!corn) throw new Error('missing corn')
+  check(corn.growth === 0, 'corn stays put on the tick the pad opens')
+  sim.tick(1, 0, 0)
+  check(corn.growth > 0, 'corn grows once the patch is open')
+
+  sim.state.coins = 10
+  check(sim.buy('pockets') === false && sim.state.upgrades.pockets === 0, 'a short purse cannot buy pockets')
+  sim.state.coins = 5000
+  check(buyBlock(sim.state.upgrades, sim.state.coins, 'hustle').ok === false, 'hustle waits for a farmhand')
+  check(sim.buy('pockets'), 'pockets buy')
+  check(carryCap(sim.state.upgrades) === 8, 'pockets grow the stack')
+  check(sim.buy('farmhands') && sim.state.helpers.length === 1, 'the first farmhand appears')
+  check(sim.buy('hustle'), 'hustle buys after a hire')
+  check(moveSpeed(sim.state.upgrades) === BOOT_SPEEDS[0], 'unbought boots stay at base speed')
+  sim.buy('boots')
+  check(moveSpeed(sim.state.upgrades) === BOOT_SPEEDS[1], 'boots raise speed')
+  sim.buy('hands')
+  check(harvestInterval(sim.state.upgrades) === HAND_INTERVALS[1], 'hands shorten the pluck')
+  sim.buy('reach')
+  check(harvestRadius(sim.state.upgrades) === REACH_RADII[1], 'reach grows')
+  sim.buy('cashier')
+  check(standCap(sim.state.upgrades) === STAND_CAPS[1], 'cashier expands the stand')
+  for (let i = 0; i < 8; i++) sim.buy('pockets')
+  check(sim.state.upgrades.pockets === maxLevel('pockets'), 'pockets stop at max')
+  check(carryCap(sim.state.upgrades) === 30, 'max pockets hold 30')
+}
+
+function helpersWork(): void {
+  const sim = new FarmSim()
+  sim.state.coins = 1000
+  check(sim.buy('farmhands'), 'hire')
+  const hand = sim.state.helpers[0]
+  if (!hand) throw new Error('missing hand')
+  sim.state.plots.corn.unlocked = true
+  for (const crop of sim.state.crops) crop.growth = 0
+  const corn = sim.state.crops.find((crop) => crop.kind === 'corn')
+  if (!corn) throw new Error('missing corn')
+  corn.growth = 1
+  hand.x = corn.x
+  hand.z = corn.z
+  hand.carry = []
+  hand.cooldown = 0
+  steps(sim, 1.2)
+  check(corn.growth < 1, 'the farmhand harvests a ripe crop')
+  check(hand.carry.includes('corn') || sim.state.stand.corn > 0, 'the corn leaves with the farmhand')
+
+  hand.carry = ['hay', 'hay']
+  hand.x = STAND_POINT.x
+  hand.z = STAND_POINT.z
+  hand.cooldown = 0
+  sim.state.customerTimer = 30
+  for (const crop of sim.state.crops) crop.growth = 0
+  steps(sim, 2)
+  check(sim.state.stand.hay >= 2, 'the farmhand stocks the stand')
+
+  sim.state.plots.coop.unlocked = true
+  const hen = sim.state.animals.find((animal) => animal.kind === 'chicken')
+  if (!hen) throw new Error('missing hen')
+  hen.feed = 0
+  hen.ready = false
+  hen.timer = 0
+  hand.carry = ['corn']
+  hand.x = FEEDERS.coop.x
+  hand.z = FEEDERS.coop.z
+  hand.cooldown = 0
+  steps(sim, 1)
+  check(hen.feed >= 1 || hen.timer > 0 || hen.ready, 'the farmhand feeds the coop')
+}
+
+function openTheYard(sim: FarmSim, hands: number, hustle: number): void {
+  for (const id of ['corn', 'coop', 'flowers', 'berries', 'pasture'] as const) {
+    sim.state.plots[id].unlocked = true
+    sim.state.plots[id].paid = PLOTS[id].cost
+  }
+  sim.state.upgrades.farmhands = hands
+  sim.state.upgrades.hustle = hustle
+  syncHelpers(sim.state)
+  for (const animal of sim.state.animals) {
+    if (animal.kind === 'cow') animal.ready = true
+  }
+}
+
+function helpersWalkAroundTheCoop(): void {
+  const sim = new FarmSim()
+  openTheYard(sim, 1, 3)
+  const hand = sim.state.helpers[0]
+  const cow = sim.state.animals.find((animal) => animal.id === 'cow-0')
+  if (!hand || !cow) throw new Error('missing farmhand or cow')
+  for (const crop of sim.state.crops) crop.growth = 0
+  for (const animal of sim.state.animals) animal.ready = animal.id === 'cow-0'
+  hand.x = 3.59
+  hand.z = 4.75
+  hand.carry = []
+  hand.cooldown = 0
+  const step = 1 / 60
+  for (let i = 0; i < 15 * 60; i++) sim.tick(step, 0, 0)
+  check(!cow.ready, 'a farmhand pinned on the coop still collects the milk')
+
+  crewKeepsWorking(3, 3)
+  crewKeepsWorking(3, 0)
+  crewKeepsWorking(2, 3)
+}
+
+/** Several minutes at the game's fixed step. Harvests and sales must still be moving after two minutes. */
+function crewKeepsWorking(hands: number, hustle: number): void {
+  const yard = new FarmSim()
+  openTheYard(yard, hands, hustle)
+  const step = 1 / 60
+  const frames = 320 * 60
+  let harvestedAt120 = 0
+  let soldAt120 = 0
+  let harvestedAt220 = 0
+  let soldAt220 = 0
+  let sawMilk = false
+  for (let i = 0; i < frames; i++) {
+    yard.tick(step, 0, 0)
+    const frame = i + 1
+    if (frame === 120 * 60) {
+      harvestedAt120 = yard.state.stats.harvested
+      soldAt120 = yard.state.stats.sold
+    }
+    if (frame === 220 * 60) {
+      harvestedAt220 = yard.state.stats.harvested
+      soldAt220 = yard.state.stats.sold
+    }
+    if (yard.state.stand.milk > 0 || yard.state.helpers.some((helper) => helper.carry.includes('milk'))) sawMilk = true
+  }
+  const label = `${hands} farmhands at hustle ${hustle}`
+  check(yard.state.stats.harvested > harvestedAt120 + 4, `${label} still harvest after 120s`)
+  check(yard.state.stats.sold > soldAt120 + 4, `${label} still stock and sell after 120s`)
+  check(yard.state.stats.harvested > harvestedAt220 + 2, `${label} still harvest near the end`)
+  check(yard.state.stats.sold > soldAt220 + 2, `${label} still sell near the end`)
+  check(sawMilk, `${label} reach the cows`)
+}
+
+function collision(): void {
+  const sim = new FarmSim()
+  sim.placePlayer(0, -2.2)
+  sim.tick(1.2, 0, -1)
+  const bodyZ = -3.5
+  const bodyR = 0.78
+  const dist = Math.hypot(sim.state.player.x, sim.state.player.z - bodyZ)
+  check(dist + 0.02 >= bodyR + TUNE.playerRadius, 'the farmer walks around the stand')
+  sim.placePlayer(0, 0)
+  sim.tick(3, -1, 0)
+  check(sim.state.player.x >= BOUNDS.minX - 0.001 && sim.state.player.x <= BOUNDS.maxX + 0.001, 'the fence holds')
+
+  const shove = new FarmSim()
+  shove.placePlayer(0, -2.15)
+  const step = 1 / 60
+  let minX = shove.state.player.x
+  let maxX = shove.state.player.x
+  for (let i = 0; i < 120; i++) {
+    shove.tick(step, 0, -1)
+    minX = Math.min(minX, shove.state.player.x)
+    maxX = Math.max(maxX, shove.state.player.x)
+  }
+  check(maxX - minX < 0.02, 'pushing into the stand does not wobble')
+  check(shove.state.player.z > -2.7, 'the farmer stops against the stand')
+
+  shove.state.plots.coop.unlocked = true
+  shove.placePlayer(4.25, 4.2)
+  let minCX = shove.state.player.x
+  let maxCX = minCX
+  for (let i = 0; i < 180; i++) {
+    shove.tick(step, 0, 1)
+    minCX = Math.min(minCX, shove.state.player.x)
+    maxCX = Math.max(maxCX, shove.state.player.x)
+  }
+  check(maxCX - minCX < 0.02, 'pushing into the coop does not wobble')
+}
+
+function saving(): void {
+  const sim = new FarmSim()
+  sim.state.coins = 42
+  sim.state.muted = true
+  sim.state.player.carry = ['egg', 'nope' as ItemId]
+  sim.state.plots.corn.paid = 11
+  const hay = ripeHay(sim)
+  hay.growth = 0.33
+  sim.state.animals[0].feed = 1
+  sim.buy('pockets')
+  const dumped = toSave(sim.state)
+  const restored = fromSave(dumped)
+  check(restored.coins === sim.state.coins, 'coins round-trip')
+  check(restored.muted === true, 'mute round-trips')
+  check(restored.player.carry[0] === 'egg' && restored.player.carry.length === 1, 'bad items are dropped on the way out of a fresh carry')
+  const again = fromSave(toSave(sim.state))
+  check(again.player.carry.includes('egg'), 'a real egg survives')
+  check(again.plots.corn.paid === 11 && !again.plots.corn.unlocked, 'partial pad progress survives')
+  check(again.crops.find((crop) => crop.id === hay.id)?.growth === 0.33, 'growth survives')
+  check(again.upgrades.pockets === 1, 'upgrades survive')
+  check(again.animals[0]?.feed === 1, 'feed survives')
+
+  const store = memory()
+  writeState(sim.state, store)
+  const loaded = loadState(store)
+  check(loaded.coins === sim.state.coins && loaded.muted, 'storage load matches')
+  clearState(store)
+  check(loadState(store).coins === 0, 'reset farm clears the save')
+
+  store.setItem(SAVE_KEY, '{')
+  check(loadState(store).coins === 0 && !loadState(store).plots.corn.unlocked, 'broken JSON starts a new farm')
+  store.setItem(SAVE_KEY, JSON.stringify({ v: 2, coins: 99 }))
+  check(loadState(store).coins === 0, 'a different save version starts over')
+  store.setItem(SAVE_KEY, JSON.stringify({ v: 1, coins: 12, player: { carry: ['hay', 'bogus', 'milk'] } }))
+  const partial = loadState(store)
+  check(partial.coins === 12, 'a partial save keeps its coins')
+  check(partial.player.carry.join(',') === 'hay,milk', 'a partial save keeps real goods only')
+  store.setItem(SAVE_KEY, JSON.stringify({ v: 1, coins: -8, upgrades: { pockets: 99, hustle: 3 } }))
+  const clamped = loadState(store)
+  check(clamped.coins === 0, 'negative coins clamp to zero')
+  check(clamped.upgrades.pockets === maxLevel('pockets'), 'upgrade levels clamp')
+  check(clamped.upgrades.hustle === 0, 'hustle without a farmhand does not load')
+  check(fromSave(null).plots.home.unlocked, 'null loads a fresh farm')
+  check(fromSave([1, 2, 3]).coins === 0, 'an array is not a save')
+
+  const walked = new FarmSim()
+  walked.state.player.movedOnce = true
+  const pile = coinValueSum(walked.state)
+  check(pile > 0, 'loose coins are waiting on a walked farm')
+  const resumed = new FarmSim(fromSave(toSave(walked.state)))
+  check(resumed.state.player.movedOnce === true, 'movedOnce round-trips')
+  const bank = resumed.state.coins
+  steps(resumed, 4)
+  check(resumed.state.player.x === walked.state.player.x && resumed.state.player.z === walked.state.player.z, 'the farmer can stand still')
+  check(coinValueSum(resumed.state) === 0, 'a reloaded farm still pulls coins in')
+  check(resumed.state.coins >= bank + pile, 'those coins land in the pocket')
+
+  const unwalked = fromSave(toSave(new FarmSim().state))
+  check(unwalked.player.movedOnce === false, 'a new farm has not walked')
+  const waiting = new FarmSim(unwalked)
+  const waitingPile = coinValueSum(waiting.state)
+  steps(waiting, 2)
+  check(coinValueSum(waiting.state) === waitingPile, 'coins wait until the first walk')
+
+  const legacy = toSave(new FarmSim().state)
+  const player = { ...legacy.player }
+  delete (player as { movedOnce?: boolean }).movedOnce
+  const oldSave = fromSave({ ...legacy, player })
+  check(oldSave.player.movedOnce === false, 'a save from before the flag does not invent a walk')
+}
+
+function dayOnTheFarm(): void {
+  const sim = new FarmSim()
+  let t = 0
+  const dt = 0.05
+  while (t < 150) {
+    const intent = botIntent(sim)
+    sim.tick(dt, intent.x, intent.z)
+    if (Math.floor(t * 2) !== Math.floor((t - dt) * 2)) considerBuy(sim)
+    assertSane(sim, t)
+    t += dt
+  }
+  check(sim.state.stats.harvested > 8, 'the farmer harvested through the day')
+  check(sim.state.plots.corn.unlocked, 'corn is open after a few minutes')
+  check(wealth(sim.state) > 70, 'the day earns a purse')
+  console.log(
+    `day wealth=${wealth(sim.state)} coins=${sim.state.coins} harvested=${sim.state.stats.harvested} sold=${sim.state.stats.sold} helpers=${sim.state.helpers.length} cashier=${sim.state.upgrades.cashier}`,
+  )
+}
+
+function botIntent(sim: FarmSim): { x: number; z: number } {
+  const state = sim.state
+  const player = state.player
+  const next = (['corn', 'coop', 'flowers', 'berries', 'pasture'] as const).find((id) => !state.plots[id].unlocked)
+  if (next && state.coins > 0 && (state.player.carry.length === 0 || state.coins >= PLOTS[next].cost - state.plots[next].paid)) {
+    const ripe = nearestRipe(state)
+    if (state.player.carry.length === 0 && ripe) return steer(player.x, player.z, ripe.x, ripe.z)
+    if (state.coins >= PLOTS[next].cost - state.plots[next].paid || state.player.carry.length === 0) {
+      return steer(player.x, player.z, PADS[next].x, PADS[next].z)
+    }
+  }
+  if (player.carry.length > 0) return steer(player.x, player.z, STAND_POINT.x, STAND_POINT.z)
+  const ripe = nearestRipe(state)
+  if (ripe) return steer(player.x, player.z, ripe.x, ripe.z)
+  return { x: 0, z: 0 }
+}
+
+function nearestRipe(state: FarmState): { x: number; z: number } | null {
+  let best: { x: number; z: number } | null = null
+  let dist = Infinity
+  for (const crop of state.crops) {
+    if (!state.plots[crop.plot].unlocked || crop.growth < 1) continue
+    const d = Math.hypot(crop.x - state.player.x, crop.z - state.player.z)
+    if (d < dist) {
+      dist = d
+      best = crop
+    }
+  }
+  return best
+}
+
+function steer(x: number, z: number, tx: number, tz: number): { x: number; z: number } {
+  const dx = tx - x
+  const dz = tz - z
+  const mag = Math.hypot(dx, dz)
+  if (mag < 0.2) return { x: 0, z: 0 }
+  return { x: dx / mag, z: dz / mag }
+}
+
+function considerBuy(sim: FarmSim): void {
+  const order: UpgradeId[] = ['farmhands', 'pockets', 'cashier', 'boots', 'hands', 'reach', 'hustle', 'farmhands', 'farmhands']
+  const next = (['corn', 'coop', 'flowers', 'berries', 'pasture'] as const).find((id) => !sim.state.plots[id].unlocked)
+  const reserve = next ? Math.max(0, PLOTS[next].cost - sim.state.plots[next].paid) : 0
+  for (const id of order) {
+    const gate = buyBlock(sim.state.upgrades, sim.state.coins - reserve, id)
+    if (gate.ok) {
+      sim.buy(id)
+      return
+    }
+  }
+}
+
+function assertSane(sim: FarmSim, t: number): void {
+  const state = sim.state
+  if (!Number.isFinite(state.coins) || state.coins < 0) failNow(`coins at ${t.toFixed(1)}`)
+  if (state.player.carry.length > carryCap(state.upgrades)) failNow(`carry at ${t.toFixed(1)}`)
+  let stock = 0
+  for (const value of Object.values(state.stand)) stock += value
+  if (stock > standCap(state.upgrades)) failNow(`stand at ${t.toFixed(1)}`)
+  if (!Number.isFinite(state.player.x) || !Number.isFinite(state.player.z)) failNow(`position at ${t.toFixed(1)}`)
+  for (const helper of state.helpers) {
+    if (helper.carry.length > 4) failNow(`helper carry at ${t.toFixed(1)}`)
+  }
+}
+
+function failNow(message: string): never {
+  throw new Error(message)
+}
+
+economyLocks()
+freshFarm()
+growth()
+harvesting()
+stockingAndSales()
+animals()
+padsAndUpgrades()
+helpersWork()
+helpersWalkAroundTheCoop()
+collision()
+saving()
+dayOnTheFarm()
+
+if (failures > 0) {
+  console.error(`${failures} failed, ${passed} passed`)
+  process.exit(1)
+}
+console.log(`ok ${passed} checks`)
