@@ -176,7 +176,7 @@ export class Hud {
     if (veil) veil.hidden = true
   }
 
-  sync(state: FarmState): void {
+  sync(state: FarmState, dt = 1 / 60): void {
     const coinText = String(state.coins)
     if (coinText !== this.coinText) {
       const gained = this.coinText !== '' && state.coins > Number(this.coinText)
@@ -225,7 +225,7 @@ export class Hud {
 
     if (!this.upgradeScrim.hidden) this.paintUpgrades(state)
     if (this.resetArmed) {
-      this.resetTimer -= 1 / 60
+      this.resetTimer -= Math.max(0, dt)
       if (this.resetTimer <= 0) this.disarmReset()
     }
   }
@@ -301,7 +301,11 @@ function countLine(items: readonly ItemId[]): string {
 
 function hintFor(state: FarmState): string {
   if (state.stats.harvested === 0) return 'Drag anywhere, or use WASD, and step onto the golden hay.'
-  if (state.stats.stocked === 0) return 'Carry the hay to the farm stand.'
+  if (state.stats.stocked === 0) {
+    const top = state.player.carry[state.player.carry.length - 1]
+    if (!top) return 'Walk the crop to the farm stand.'
+    return `Carry the ${ITEM_NAME[top].toLowerCase()} to the farm stand.`
+  }
   if (state.stats.earned === 0 && coinValueSum(state) > 0) return 'Walk through the coins. They jump into your pocket.'
   if (activePad(state)) return ''
   if (state.player.carry.length > 0) return ''

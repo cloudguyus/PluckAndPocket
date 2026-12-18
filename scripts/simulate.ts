@@ -23,7 +23,7 @@ import {
   upgradeCosts,
 } from '../src/game/economy'
 import { BOUNDS, FEEDERS, PADS, STAND_POINT } from '../src/game/layout'
-import { FarmSim, TUNE, coinValueSum, wealth, type FarmState } from '../src/game/sim'
+import { FarmSim, TUNE, coinValueSum, syncHelpers, wealth, type FarmState } from '../src/game/sim'
 import { SAVE_KEY, type StorageLike, clearState, fromSave, loadState, toSave, writeState } from '../src/game/storage'
 import { UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
 
@@ -340,6 +340,53 @@ function helpersWork(): void {
   check(hen.feed >= 1 || hen.timer > 0 || hen.ready, 'the farmhand feeds the coop')
 }
 
+function helpersWalkAroundTheCoop(): void {
+  const sim = new FarmSim()
+  for (const id of ['corn', 'coop', 'flowers', 'berries', 'pasture'] as const) {
+    sim.state.plots[id].unlocked = true
+    sim.state.plots[id].paid = PLOTS[id].cost
+  }
+  sim.state.upgrades.farmhands = 1
+  sim.state.upgrades.hustle = 3
+  syncHelpers(sim.state)
+  const hand = sim.state.helpers[0]
+  const cow = sim.state.animals.find((animal) => animal.id === 'cow-0')
+  if (!hand || !cow) throw new Error('missing farmhand or cow')
+  cow.ready = true
+  for (const crop of sim.state.crops) crop.growth = 0
+  hand.x = 3.59
+  hand.z = 4.75
+  hand.carry = []
+  hand.cooldown = 0
+  steps(sim, 12)
+  check(!cow.ready, 'a farmhand pinned on the coop still collects the milk')
+
+  const yard = new FarmSim()
+  for (const id of ['corn', 'coop', 'flowers', 'berries', 'pasture'] as const) {
+    yard.state.plots[id].unlocked = true
+    yard.state.plots[id].paid = PLOTS[id].cost
+  }
+  yard.state.upgrades.farmhands = 3
+  yard.state.upgrades.hustle = 3
+  syncHelpers(yard.state)
+  for (const animal of yard.state.animals) {
+    if (animal.kind === 'cow') animal.ready = true
+  }
+  let mark = 0
+  let sawMilk = false
+  const dt = 0.05
+  for (let t = 0; t < 160; t += dt) {
+    yard.tick(dt, 0, 0)
+    if (mark === 0 && t >= 90) mark = yard.state.stats.harvested + yard.state.stats.sold
+    if (yard.state.stand.milk > 0 || yard.state.helpers.some((helper) => helper.carry.includes('milk'))) sawMilk = true
+  }
+  const later = yard.state.stats.harvested + yard.state.stats.sold
+  check(later > mark + 4, 'three farmhands keep harvesting after the pasture is open')
+  check(sawMilk, 'farmhands reach the cows and take the milk')
+  const piled = yard.state.helpers.filter((helper) => Math.hypot(helper.x - 3.59, helper.z - 4.75) < 0.3 && helper.stall > 0.4)
+  check(piled.length === 0, 'farmhands are not stuck on the south side of the coop')
+}
+
 function collision(): void {
   const sim = new FarmSim()
   sim.placePlayer(0, -2.2)
@@ -495,6 +542,7 @@ stockingAndSales()
 animals()
 padsAndUpgrades()
 helpersWork()
+helpersWalkAroundTheCoop()
 collision()
 saving()
 dayOnTheFarm()

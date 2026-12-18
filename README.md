@@ -124,4 +124,4 @@ vercel.json             static build settings
 
 - This repo was checked in desktop Chrome, including a tall window, not on a physical iPhone.
 - The visible backpack shows the top 16 carried items. The counter is the full stack.
-- Farmhands path in straight lines and slide around the stand, the coop, and the scarecrow. They do not pick up coins. You still walk the coins home, which is the pocket part of the game.
+- Farmhands walk around the stand, the coop, and the scarecrow. If a path stays blocked they step aside and take another job. They do not pick up coins. You still walk the coins home, which is the pocket part of the game.

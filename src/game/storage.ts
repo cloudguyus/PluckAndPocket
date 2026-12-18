@@ -177,6 +177,10 @@ export function fromSave(raw: unknown): FarmState {
         cooldown: num(helper.cooldown, 0, 5, 0),
         walk: 0,
         moving: false,
+        stall: 0,
+        detour: 0,
+        detourX: num(helper.x, -30, 30, 0),
+        detourZ: num(helper.z, -30, 30, 0),
       })
     }
   }

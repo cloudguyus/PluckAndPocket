@@ -32,6 +32,8 @@ export class Game {
     this.input = new MoveInput(this.hud.stick, this.hud.knob, () => this.engage())
     this.hud.sync(this.sim.state)
     window.addEventListener('resize', this.onResize)
+    window.addEventListener('orientationchange', this.onResize)
+    window.visualViewport?.addEventListener('resize', this.onResize)
     window.addEventListener('pointerdown', this.engage, { capture: true })
     document.addEventListener('visibilitychange', this.onHide)
     window.addEventListener('pagehide', this.persist)
@@ -49,6 +51,8 @@ export class Game {
     this.input.destroy()
     this.world.destroy()
     window.removeEventListener('resize', this.onResize)
+    window.removeEventListener('orientationchange', this.onResize)
+    window.visualViewport?.removeEventListener('resize', this.onResize)
     window.removeEventListener('pointerdown', this.engage, { capture: true })
     document.removeEventListener('visibilitychange', this.onHide)
     window.removeEventListener('pagehide', this.persist)
@@ -74,7 +78,7 @@ export class Game {
     }
     this.play(events)
     this.world.sync(this.sim.state, events, dt)
-    this.hud.sync(this.sim.state)
+    this.hud.sync(this.sim.state, dt)
     this.saveAcc += dt
     if (this.saveAcc > 2) {
       this.saveAcc = 0
