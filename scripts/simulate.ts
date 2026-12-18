@@ -444,6 +444,31 @@ function saving(): void {
   check(clamped.upgrades.hustle === 0, 'hustle without a farmhand does not load')
   check(fromSave(null).plots.home.unlocked, 'null loads a fresh farm')
   check(fromSave([1, 2, 3]).coins === 0, 'an array is not a save')
+
+  const walked = new FarmSim()
+  walked.state.player.movedOnce = true
+  const pile = coinValueSum(walked.state)
+  check(pile > 0, 'loose coins are waiting on a walked farm')
+  const resumed = new FarmSim(fromSave(toSave(walked.state)))
+  check(resumed.state.player.movedOnce === true, 'movedOnce round-trips')
+  const bank = resumed.state.coins
+  steps(resumed, 4)
+  check(resumed.state.player.x === walked.state.player.x && resumed.state.player.z === walked.state.player.z, 'the farmer can stand still')
+  check(coinValueSum(resumed.state) === 0, 'a reloaded farm still pulls coins in')
+  check(resumed.state.coins >= bank + pile, 'those coins land in the pocket')
+
+  const unwalked = fromSave(toSave(new FarmSim().state))
+  check(unwalked.player.movedOnce === false, 'a new farm has not walked')
+  const waiting = new FarmSim(unwalked)
+  const waitingPile = coinValueSum(waiting.state)
+  steps(waiting, 2)
+  check(coinValueSum(waiting.state) === waitingPile, 'coins wait until the first walk')
+
+  const legacy = toSave(new FarmSim().state)
+  const player = { ...legacy.player }
+  delete (player as { movedOnce?: boolean }).movedOnce
+  const oldSave = fromSave({ ...legacy, player })
+  check(oldSave.player.movedOnce === false, 'a save from before the flag does not invent a walk')
 }
 
 function dayOnTheFarm(): void {

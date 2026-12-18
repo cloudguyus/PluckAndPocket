@@ -34,7 +34,7 @@ interface SaveFile {
   muted: boolean
   customerTimer: number
   nextId: number
-  player: { x: number; z: number; yaw: number; carry: ItemId[]; cooldown: number }
+  player: { x: number; z: number; yaw: number; carry: ItemId[]; cooldown: number; movedOnce: boolean }
   plots: Record<PlotId, { paid: number; unlocked: boolean }>
   crops: { id: string; growth: number }[]
   animals: { id: string; feed: number; timer: number; ready: boolean }[]
@@ -59,6 +59,7 @@ export function toSave(state: FarmState): SaveFile {
       yaw: state.player.yaw,
       carry: state.player.carry.slice(),
       cooldown: state.player.cooldown,
+      movedOnce: state.player.movedOnce === true,
     },
     plots: {
       home: { ...state.plots.home },
@@ -113,6 +114,7 @@ export function fromSave(raw: unknown): FarmState {
     state.player.yaw = num(data.player.yaw, -20, 20, state.player.yaw)
     state.player.cooldown = num(data.player.cooldown, 0, 5, 0)
     state.player.carry = itemList(data.player.carry)
+    state.player.movedOnce = data.player.movedOnce === true
   }
 
   if (data.plots && typeof data.plots === 'object') {

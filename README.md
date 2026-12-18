@@ -79,7 +79,7 @@ npm run preview   # serve dist/
 
 ## Save
 
-The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, and mute. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
+The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, whether the farmer has already walked, and mute. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
 
 ## Deploy on Vercel
 
