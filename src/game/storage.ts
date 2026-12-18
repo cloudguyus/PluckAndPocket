@@ -180,9 +180,12 @@ export function fromSave(raw: unknown): FarmState {
         walk: 0,
         moving: false,
         stall: 0,
-        detour: 0,
-        detourX: num(helper.x, -30, 30, 0),
-        detourZ: num(helper.z, -30, 30, 0),
+        bestDist: 0,
+        aimX: num(helper.x, -30, 30, 0),
+        aimZ: num(helper.z, -30, 30, 0),
+        bypass: 0,
+        bypassX: 0,
+        bypassZ: 0,
       })
     }
   }

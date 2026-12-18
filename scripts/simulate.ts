@@ -340,51 +340,70 @@ function helpersWork(): void {
   check(hen.feed >= 1 || hen.timer > 0 || hen.ready, 'the farmhand feeds the coop')
 }
 
-function helpersWalkAroundTheCoop(): void {
-  const sim = new FarmSim()
+function openTheYard(sim: FarmSim, hands: number, hustle: number): void {
   for (const id of ['corn', 'coop', 'flowers', 'berries', 'pasture'] as const) {
     sim.state.plots[id].unlocked = true
     sim.state.plots[id].paid = PLOTS[id].cost
   }
-  sim.state.upgrades.farmhands = 1
-  sim.state.upgrades.hustle = 3
+  sim.state.upgrades.farmhands = hands
+  sim.state.upgrades.hustle = hustle
   syncHelpers(sim.state)
+  for (const animal of sim.state.animals) {
+    if (animal.kind === 'cow') animal.ready = true
+  }
+}
+
+function helpersWalkAroundTheCoop(): void {
+  const sim = new FarmSim()
+  openTheYard(sim, 1, 3)
   const hand = sim.state.helpers[0]
   const cow = sim.state.animals.find((animal) => animal.id === 'cow-0')
   if (!hand || !cow) throw new Error('missing farmhand or cow')
-  cow.ready = true
   for (const crop of sim.state.crops) crop.growth = 0
+  for (const animal of sim.state.animals) animal.ready = animal.id === 'cow-0'
   hand.x = 3.59
   hand.z = 4.75
   hand.carry = []
   hand.cooldown = 0
-  steps(sim, 12)
+  const step = 1 / 60
+  for (let i = 0; i < 15 * 60; i++) sim.tick(step, 0, 0)
   check(!cow.ready, 'a farmhand pinned on the coop still collects the milk')
 
+  crewKeepsWorking(3, 3)
+  crewKeepsWorking(3, 0)
+  crewKeepsWorking(2, 3)
+}
+
+/** Several minutes at the game's fixed step. Harvests and sales must still be moving after two minutes. */
+function crewKeepsWorking(hands: number, hustle: number): void {
   const yard = new FarmSim()
-  for (const id of ['corn', 'coop', 'flowers', 'berries', 'pasture'] as const) {
-    yard.state.plots[id].unlocked = true
-    yard.state.plots[id].paid = PLOTS[id].cost
-  }
-  yard.state.upgrades.farmhands = 3
-  yard.state.upgrades.hustle = 3
-  syncHelpers(yard.state)
-  for (const animal of yard.state.animals) {
-    if (animal.kind === 'cow') animal.ready = true
-  }
-  let mark = 0
+  openTheYard(yard, hands, hustle)
+  const step = 1 / 60
+  const frames = 320 * 60
+  let harvestedAt120 = 0
+  let soldAt120 = 0
+  let harvestedAt220 = 0
+  let soldAt220 = 0
   let sawMilk = false
-  const dt = 0.05
-  for (let t = 0; t < 160; t += dt) {
-    yard.tick(dt, 0, 0)
-    if (mark === 0 && t >= 90) mark = yard.state.stats.harvested + yard.state.stats.sold
+  for (let i = 0; i < frames; i++) {
+    yard.tick(step, 0, 0)
+    const frame = i + 1
+    if (frame === 120 * 60) {
+      harvestedAt120 = yard.state.stats.harvested
+      soldAt120 = yard.state.stats.sold
+    }
+    if (frame === 220 * 60) {
+      harvestedAt220 = yard.state.stats.harvested
+      soldAt220 = yard.state.stats.sold
+    }
     if (yard.state.stand.milk > 0 || yard.state.helpers.some((helper) => helper.carry.includes('milk'))) sawMilk = true
   }
-  const later = yard.state.stats.harvested + yard.state.stats.sold
-  check(later > mark + 4, 'three farmhands keep harvesting after the pasture is open')
-  check(sawMilk, 'farmhands reach the cows and take the milk')
-  const piled = yard.state.helpers.filter((helper) => Math.hypot(helper.x - 3.59, helper.z - 4.75) < 0.3 && helper.stall > 0.4)
-  check(piled.length === 0, 'farmhands are not stuck on the south side of the coop')
+  const label = `${hands} farmhands at hustle ${hustle}`
+  check(yard.state.stats.harvested > harvestedAt120 + 4, `${label} still harvest after 120s`)
+  check(yard.state.stats.sold > soldAt120 + 4, `${label} still stock and sell after 120s`)
+  check(yard.state.stats.harvested > harvestedAt220 + 2, `${label} still harvest near the end`)
+  check(yard.state.stats.sold > soldAt220 + 2, `${label} still sell near the end`)
+  check(sawMilk, `${label} reach the cows`)
 }
 
 function collision(): void {
@@ -398,6 +417,30 @@ function collision(): void {
   sim.placePlayer(0, 0)
   sim.tick(3, -1, 0)
   check(sim.state.player.x >= BOUNDS.minX - 0.001 && sim.state.player.x <= BOUNDS.maxX + 0.001, 'the fence holds')
+
+  const shove = new FarmSim()
+  shove.placePlayer(0, -2.15)
+  const step = 1 / 60
+  let minX = shove.state.player.x
+  let maxX = shove.state.player.x
+  for (let i = 0; i < 120; i++) {
+    shove.tick(step, 0, -1)
+    minX = Math.min(minX, shove.state.player.x)
+    maxX = Math.max(maxX, shove.state.player.x)
+  }
+  check(maxX - minX < 0.02, 'pushing into the stand does not wobble')
+  check(shove.state.player.z > -2.7, 'the farmer stops against the stand')
+
+  shove.state.plots.coop.unlocked = true
+  shove.placePlayer(4.25, 4.2)
+  let minCX = shove.state.player.x
+  let maxCX = minCX
+  for (let i = 0; i < 180; i++) {
+    shove.tick(step, 0, 1)
+    minCX = Math.min(minCX, shove.state.player.x)
+    maxCX = Math.max(maxCX, shove.state.player.x)
+  }
+  check(maxCX - minCX < 0.02, 'pushing into the coop does not wobble')
 }
 
 function saving(): void {

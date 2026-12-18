@@ -97,12 +97,16 @@ export interface HelperState {
   cooldown: number
   walk: number
   moving: boolean
-  /** Seconds spent failing to get closer to the current job. */
+  /** Seconds spent without getting closer to the current job. */
   stall: number
-  /** Seconds left on a sidestep taken when a straight path stays blocked. */
-  detour: number
-  detourX: number
-  detourZ: number
+  /** Closest this job has been. */
+  bestDist: number
+  aimX: number
+  aimZ: number
+  /** Committed orbit direction around one obstacle: -1, 0, or 1. */
+  bypass: number
+  bypassX: number
+  bypassZ: number
 }
 
 export interface CustomerState {
@@ -287,9 +291,12 @@ export function syncHelpers(state: FarmState): void {
       walk: 0,
       moving: false,
       stall: 0,
-      detour: 0,
-      detourX: home.x,
-      detourZ: home.z,
+      bestDist: 0,
+      aimX: home.x,
+      aimZ: home.z,
+      bypass: 0,
+      bypassX: home.x,
+      bypassZ: home.z,
     })
   }
   while (state.helpers.length > want) {
@@ -368,31 +375,20 @@ function helpers(state: FarmState, events: SimEvent[], dt: number): void {
   const action = helperActionInterval(state.upgrades)
   state.helpers.forEach((helper, index) => {
     helper.cooldown = Math.max(0, helper.cooldown - dt)
-    if (helper.detour > 0) {
-      helper.detour = Math.max(0, helper.detour - dt)
-      stepAgent(state, helper, helper.detourX, helper.detourZ, speed, dt, true)
-      if (Math.hypot(helper.x - helper.detourX, helper.z - helper.detourZ) < 0.35) helper.detour = 0
-      return
-    }
     const target = helperTarget(state, helper)
     if (!target) {
+      helper.bypass = 0
       const home = HELPER_HOMES[index] ?? HELPER_HOMES[0]
       idleOrHome(state, helper, home.x, home.z, speed, dt)
       return
     }
     const dist = Math.hypot(target.x - helper.x, target.z - helper.z)
     if (dist > target.arrive) {
-      const beforeX = helper.x
-      const beforeZ = helper.z
-      stepAgent(state, helper, target.x, target.z, speed, dt, true)
-      const after = Math.hypot(target.x - helper.x, target.z - helper.z)
-      const moved = Math.hypot(helper.x - beforeX, helper.z - beforeZ)
-      if (after > dist - 0.012 && moved < 0.012) helper.stall += dt
-      else helper.stall = 0
-      if (helper.stall > 0.9) sidestep(helper, target.x, target.z, index)
+      moveHelper(state, helper, target.x, target.z, speed, dt)
       return
     }
     helper.stall = 0
+    helper.bypass = 0
     helper.moving = false
     if (helper.cooldown > 0) return
     if (target.act === 'stock') {
@@ -433,16 +429,166 @@ function helperTarget(state: FarmState, helper: HelperState): ActTarget | null {
   return null
 }
 
-/** Step off a blocked line so the next job is not the same wall. */
-function sidestep(helper: HelperState, tx: number, tz: number, index: number): void {
+const HELPER_RADIUS = TUNE.playerRadius * 0.9
+
+/**
+ * Walk toward a job. A blocked step commits to one side of that obstacle and
+ * keeps it until the straight line is clear, or until a second of travel
+ * still isn't getting closer.
+ */
+function moveHelper(state: FarmState, helper: HelperState, tx: number, tz: number, speed: number, dt: number): void {
+  const obstacles = blocks(state)
   const dx = tx - helper.x
   const dz = tz - helper.z
-  const len = Math.hypot(dx, dz) || 1
-  const side = index % 2 === 0 ? 1 : -1
-  helper.detourX = helper.x + (-dz / len) * side * 1.7
-  helper.detourZ = helper.z + (dx / len) * side * 1.7
-  helper.detour = 0.85
-  helper.stall = 0
+  const dist = Math.hypot(dx, dz)
+  if (dist < 0.04) {
+    helper.moving = false
+    helper.bypass = 0
+    return
+  }
+  if (Math.hypot(helper.aimX - tx, helper.aimZ - tz) > 0.4) {
+    helper.aimX = tx
+    helper.aimZ = tz
+    helper.bestDist = dist
+    helper.stall = 0
+    helper.bypass = 0
+  }
+  const step = Math.min(dist, speed * dt)
+  const direct = slide(helper.x, helper.z, (dx / dist) * step, (dz / dist) * step, HELPER_RADIUS, obstacles, BOUNDS)
+  const gained = dist - Math.hypot(tx - direct.x, tz - direct.z)
+  const blocker = obstacleOnPath(helper.x, helper.z, tx, tz, HELPER_RADIUS, obstacles)
+  if (!blocker && gained >= step * 0.45) {
+    helper.moving = Math.hypot(direct.x - helper.x, direct.z - helper.z) > 0.002
+    helper.x = direct.x
+    helper.z = direct.z
+    helper.bypass = 0
+    noteHelperProgress(helper, Math.hypot(tx - helper.x, tz - helper.z), dt)
+    turnHelper(helper, dx, dz, dt)
+    return
+  }
+  const orbit = blocker ?? nearestObstacle(helper.x, helper.z, HELPER_RADIUS, obstacles)
+  if (!orbit) {
+    helper.moving = Math.hypot(direct.x - helper.x, direct.z - helper.z) > 0.002
+    helper.x = direct.x
+    helper.z = direct.z
+    noteHelperProgress(helper, Math.hypot(tx - helper.x, tz - helper.z), dt)
+    turnHelper(helper, dx, dz, dt)
+    return
+  }
+  const same = helper.bypass !== 0 && Math.hypot(helper.bypassX - orbit.x, helper.bypassZ - orbit.z) < 0.25
+  if (!same) {
+    helper.bypass = pickOrbitSide(helper.x, helper.z, orbit, tx, tz, HELPER_RADIUS)
+    helper.bypassX = orbit.x
+    helper.bypassZ = orbit.z
+    helper.stall = 0
+    helper.bestDist = dist
+  }
+  const next = orbitStep(helper.x, helper.z, orbit, helper.bypass, step, HELPER_RADIUS)
+  const moved = slide(helper.x, helper.z, next.x - helper.x, next.z - helper.z, HELPER_RADIUS, obstacles, BOUNDS)
+  helper.moving = Math.hypot(moved.x - helper.x, moved.z - helper.z) > 0.002
+  helper.x = moved.x
+  helper.z = moved.z
+  const after = Math.hypot(tx - helper.x, tz - helper.z)
+  if (noteHelperProgress(helper, after, dt)) {
+    helper.bypass = helper.bypass === 0 ? 1 : -helper.bypass
+    helper.stall = 0
+    helper.bestDist = after
+  }
+  turnHelper(helper, tx - helper.x, tz - helper.z, dt)
+}
+
+function noteHelperProgress(helper: HelperState, dist: number, dt: number): boolean {
+  if (dist < helper.bestDist - 0.05) {
+    helper.bestDist = dist
+    helper.stall = 0
+    return false
+  }
+  if (dist > helper.bestDist + 0.12) helper.stall += dt
+  else helper.stall = Math.max(0, helper.stall - dt * 0.35)
+  return helper.stall > 1.05
+}
+
+function turnHelper(helper: HelperState, dx: number, dz: number, dt: number): void {
+  if (dx * dx + dz * dz < 1e-6) return
+  helper.yaw = lerpAngle(helper.yaw, Math.atan2(dx, dz), 1 - Math.exp(-10 * dt))
+  if (helper.moving) helper.walk += dt * 9
+}
+
+function pickOrbitSide(x: number, z: number, orbit: Obstacle, tx: number, tz: number, radius: number): 1 | -1 {
+  const score = (side: 1 | -1) => {
+    let px = x
+    let pz = z
+    for (let i = 0; i < 10; i++) {
+      const next = orbitStep(px, pz, orbit, side, 0.32, radius)
+      px = next.x
+      pz = next.z
+      if (!obstacleOnPath(px, pz, tx, tz, radius, [orbit])) return Math.hypot(tx - px, tz - pz) - 20
+    }
+    return Math.hypot(tx - px, tz - pz)
+  }
+  return score(1) <= score(-1) ? 1 : -1
+}
+
+function orbitStep(x: number, z: number, orbit: Obstacle, side: number, step: number, radius: number): { x: number; z: number } {
+  const min = radius + orbit.r + 0.06
+  let rx = x - orbit.x
+  let rz = z - orbit.z
+  let len = Math.hypot(rx, rz)
+  if (len < 1e-5) {
+    rx = 1
+    rz = 0
+    len = 1
+  }
+  const ang = ((side < 0 ? -1 : 1) * step) / Math.max(len, min)
+  const cos = Math.cos(ang)
+  const sin = Math.sin(ang)
+  const qx = rx * cos - rz * sin
+  const qz = rx * sin + rz * cos
+  const qlen = Math.hypot(qx, qz) || 1
+  const nextLen = len > min ? Math.max(min, len - step) : min
+  return { x: orbit.x + (qx / qlen) * nextLen, z: orbit.z + (qz / qlen) * nextLen }
+}
+
+function obstacleOnPath(
+  x: number,
+  z: number,
+  tx: number,
+  tz: number,
+  radius: number,
+  obstacles: readonly Obstacle[],
+): Obstacle | null {
+  const dx = tx - x
+  const dz = tz - z
+  const len2 = dx * dx + dz * dz
+  if (len2 < 1e-6) return null
+  let best: Obstacle | null = null
+  let bestT = Infinity
+  for (const obstacle of obstacles) {
+    const reach = radius + obstacle.r
+    const t = clamp(((obstacle.x - x) * dx + (obstacle.z - z) * dz) / len2, 0, 1)
+    if (t < 0.04) continue
+    const px = x + dx * t
+    const pz = z + dz * t
+    if (Math.hypot(px - obstacle.x, pz - obstacle.z) >= reach) continue
+    if (t < bestT) {
+      best = obstacle
+      bestT = t
+    }
+  }
+  return best
+}
+
+function nearestObstacle(x: number, z: number, radius: number, obstacles: readonly Obstacle[]): Obstacle | null {
+  let best: Obstacle | null = null
+  let bestD = Infinity
+  for (const obstacle of obstacles) {
+    const dist = Math.hypot(x - obstacle.x, z - obstacle.z) - obstacle.r - radius
+    if (dist < bestD) {
+      best = obstacle
+      bestD = dist
+    }
+  }
+  return bestD < 0.8 ? best : null
 }
 
 function idleOrHome(
@@ -893,6 +1039,7 @@ function blocks(state: FarmState): Obstacle[] {
   return obstaclesFor({ coop: state.plots.coop.unlocked })
 }
 
+/** Axis slide. A step straight into a circle stops, so the farmer does not wobble. */
 export function slide(
   x: number,
   z: number,
@@ -902,92 +1049,14 @@ export function slide(
   obstacles: readonly Obstacle[],
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
 ): { x: number; z: number } {
-  const freed = pushOut(x, z, radius, obstacles)
-  const cx = clamp(freed.x, bounds.minX, bounds.maxX)
-  const cz = clamp(freed.z, bounds.minZ, bounds.maxZ)
-  const nx = clamp(cx + dx, bounds.minX, bounds.maxX)
-  const nz = clamp(cz + dz, bounds.minZ, bounds.maxZ)
+  const nx = clamp(x + dx, bounds.minX, bounds.maxX)
+  const nz = clamp(z + dz, bounds.minZ, bounds.maxZ)
   if (!hits(nx, nz, radius, obstacles)) return { x: nx, z: nz }
-
-  const blocker = blockingObstacle(cx, cz, nx, nz, radius, obstacles)
-  if (blocker) {
-    const rx = cx - blocker.x
-    const rz = cz - blocker.z
-    const len = Math.hypot(rx, rz) || 1
-    const tx = -rz / len
-    const tz = rx / len
-    const speed = Math.hypot(dx, dz)
-    let along = dx * tx + dz * tz
-    // A step aimed at the middle of a circle has no tangent. Pick a side and walk it.
-    if (Math.abs(along) < speed * 0.45) {
-      const cross = dx * (rz / len) - dz * (rx / len)
-      along = (Math.abs(cross) > 1e-4 ? Math.sign(cross) : -1) * speed
-    }
-    const sx = clamp(cx + tx * along, bounds.minX, bounds.maxX)
-    const sz = clamp(cz + tz * along, bounds.minZ, bounds.maxZ)
-    if (!hits(sx, sz, radius, obstacles)) return { x: sx, z: sz }
-    const ox = clamp(cx - tx * along, bounds.minX, bounds.maxX)
-    const oz = clamp(cz - tz * along, bounds.minZ, bounds.maxZ)
-    if (!hits(ox, oz, radius, obstacles)) return { x: ox, z: oz }
-  }
-
-  const xOnly = clamp(cx + dx, bounds.minX, bounds.maxX)
-  if (!hits(xOnly, cz, radius, obstacles)) return { x: xOnly, z: cz }
-  const zOnly = clamp(cz + dz, bounds.minZ, bounds.maxZ)
-  if (!hits(cx, zOnly, radius, obstacles)) return { x: cx, z: zOnly }
-  return { x: cx, z: cz }
-}
-
-function pushOut(
-  x: number,
-  z: number,
-  radius: number,
-  obstacles: readonly Obstacle[],
-): { x: number; z: number } {
-  let px = x
-  let pz = z
-  for (let pass = 0; pass < 3; pass++) {
-    let moved = false
-    for (const obstacle of obstacles) {
-      let ox = px - obstacle.x
-      let oz = pz - obstacle.z
-      let dist = Math.hypot(ox, oz)
-      const min = radius + obstacle.r
-      if (dist >= min) continue
-      if (dist < 1e-5) {
-        ox = 1
-        oz = 0
-        dist = 1
-      }
-      const scale = (min - dist) / dist + 0.004
-      px += ox * scale
-      pz += oz * scale
-      moved = true
-    }
-    if (!moved) break
-  }
-  return { x: px, z: pz }
-}
-
-function blockingObstacle(
-  x: number,
-  z: number,
-  nx: number,
-  nz: number,
-  radius: number,
-  obstacles: readonly Obstacle[],
-): Obstacle | null {
-  let best: Obstacle | null = null
-  let bestD = Infinity
-  for (const obstacle of obstacles) {
-    if (Math.hypot(nx - obstacle.x, nz - obstacle.z) >= radius + obstacle.r) continue
-    const dist = Math.hypot(x - obstacle.x, z - obstacle.z)
-    if (dist < bestD) {
-      best = obstacle
-      bestD = dist
-    }
-  }
-  return best
+  const xOnly = clamp(x + dx, bounds.minX, bounds.maxX)
+  if (!hits(xOnly, z, radius, obstacles)) return { x: xOnly, z }
+  const zOnly = clamp(z + dz, bounds.minZ, bounds.maxZ)
+  if (!hits(x, zOnly, radius, obstacles)) return { x, z: zOnly }
+  return { x, z }
 }
 
 function hits(x: number, z: number, radius: number, obstacles: readonly Obstacle[]): boolean {
