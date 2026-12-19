@@ -11,7 +11,6 @@ import {
 } from './economy'
 import { ITEM_IDS, PLOT_IDS, isItemId, isUpgradeId, type ItemId, type PlotId } from './types'
 import {
-  applyDoubleFarm,
   ensureFarmLayout,
   freshState,
   syncHelpers,
@@ -38,6 +37,7 @@ interface SaveFile {
   customerTimer: number
   nextId: number
   farmDoubled: boolean
+  won: boolean
   player: { x: number; z: number; yaw: number; carry: ItemId[]; cooldown: number; movedOnce: boolean }
   plots: Record<PlotId, { paid: number; unlocked: boolean }>
   crops: { id: string; growth: number }[]
@@ -60,6 +60,7 @@ export function toSave(state: FarmState): SaveFile {
     customerTimer: state.customerTimer,
     nextId: state.nextId,
     farmDoubled: state.farmDoubled === true,
+    won: state.won === true,
     player: {
       x: state.player.x,
       z: state.player.z,
@@ -108,6 +109,7 @@ export function fromSave(raw: unknown): FarmState {
   state.customerTimer = num(data.customerTimer, 0, 30, state.customerTimer)
   state.nextId = int(data.nextId, 1, 1_000_000_000, state.nextId)
   state.farmDoubled = data.farmDoubled === true
+  state.won = data.won === true
 
   if (data.player && typeof data.player === 'object') {
     state.player.x = num(data.player.x, -30, 30, state.player.x)
@@ -130,8 +132,7 @@ export function fromSave(raw: unknown): FarmState {
   state.plots.home.unlocked = true
   state.plots.home.paid = 0
 
-  if (state.farmDoubled) applyDoubleFarm(state)
-  else ensureFarmLayout(state)
+  ensureFarmLayout(state)
 
   if (Array.isArray(data.crops)) {
     const growthById = new Map<string, number>()

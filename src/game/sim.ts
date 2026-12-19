@@ -8,6 +8,7 @@ import {
   PRODUCE_SECONDS,
   SELL,
   acceptsFeed,
+  allPlotsOpen,
   applyUpgrade,
   autoBankOn,
   basePlotsOpen,
@@ -174,6 +175,7 @@ export interface FarmState {
   customerTimer: number
   nextId: number
   farmDoubled: boolean
+  won: boolean
   player: {
     x: number
     z: number
@@ -209,6 +211,7 @@ export type SimEvent =
   | { type: 'pay'; x: number; z: number }
   | { type: 'ready'; x: number; z: number; item: ItemId }
   | { type: 'expand' }
+  | { type: 'win' }
 
 const EVENT_CAP = 80
 
@@ -242,6 +245,7 @@ export function freshState(): FarmState {
     customerTimer: 0.4,
     nextId: 1,
     farmDoubled: false,
+    won: false,
     player: {
       x: PLAYER_SPAWN.x,
       z: PLAYER_SPAWN.z,
@@ -304,6 +308,7 @@ export class FarmSim {
     customers(state, this.events, dt)
     coins(state, this.events, dt)
     if (autoBankOn(state.upgrades)) sweepStandCoins(state, this.events)
+    maybeWin(state, this.events)
     if (this.events.length > EVENT_CAP) this.events.splice(0, this.events.length - EVENT_CAP)
   }
 
@@ -320,16 +325,20 @@ export class FarmSim {
     syncHelpers(this.state)
     this.events.push({ type: 'upgrade', id })
     if (id === 'autoBank') sweepStandCoins(this.state, this.events)
+    maybeWin(this.state, this.events)
     return true
   }
 
   doubleFarm(): boolean {
     const gate = doubleFarmBlock(this.state)
     if (!gate.ok) return false
-    this.state.coins -= DOUBLE_FARM_COST
     applyDoubleFarm(this.state)
     this.events.push({ type: 'expand' })
     return true
+  }
+
+  checkWin(): boolean {
+    return maybeWin(this.state, this.events)
   }
 }
 
@@ -342,11 +351,35 @@ export function doubleFarmBlock(state: FarmState): { ok: boolean; reason: string
 }
 
 export function applyDoubleFarm(state: FarmState): void {
+  const muted = state.muted === true
+  const fresh = freshState()
+  state.seed = fresh.seed
+  state.coins = 0
+  state.muted = muted
+  state.payAcc = 0
+  state.customerTimer = fresh.customerTimer
+  state.nextId = fresh.nextId
   state.farmDoubled = true
-  for (const id of EXPAND_PLOT_IDS) {
-    state.plots[id].unlocked = true
-    state.plots[id].paid = 0
+  state.won = false
+  state.player = {
+    x: PLAYER_SPAWN.x,
+    z: PLAYER_SPAWN.z,
+    yaw: 0,
+    walk: 0,
+    carry: [],
+    cooldown: 0,
+    moving: false,
+    movedOnce: false,
   }
+  state.plots = fresh.plots
+  state.crops = CROPS.map((crop) => ({ ...crop }))
+  state.animals = ANIMALS.map((animal) => ({ ...animal, feed: 0, timer: 0, ready: false }))
+  state.helpers = []
+  state.customers = []
+  state.coinsWorld = fresh.coinsWorld
+  state.stand = emptyStand()
+  state.upgrades = freshUpgrades()
+  state.stats = { harvested: 0, stocked: 0, sold: 0, earned: 0, fed: 0 }
   ensureFarmLayout(state)
 }
 
@@ -360,9 +393,6 @@ export function ensureFarmLayout(state: FarmState): void {
     }
     return
   }
-  for (const id of EXPAND_PLOT_IDS) {
-    state.plots[id].unlocked = true
-  }
   for (const spot of CROPS_NORTH) {
     if (!state.crops.some((crop) => crop.id === spot.id)) state.crops.push({ ...spot })
   }
@@ -371,6 +401,17 @@ export function ensureFarmLayout(state: FarmState): void {
       state.animals.push({ ...spot, feed: 0, timer: 0, ready: false })
     }
   }
+}
+
+export function canWin(state: FarmState): boolean {
+  return state.farmDoubled && allPlotsOpen(state.plots) && upgradesMaxed(state.upgrades)
+}
+
+export function maybeWin(state: FarmState, events: SimEvent[]): boolean {
+  if (state.won || !canWin(state)) return false
+  state.won = true
+  events.push({ type: 'win' })
+  return true
 }
 
 export function farmBounds(state: FarmState): FarmBounds {
@@ -1226,11 +1267,21 @@ function collectCoin(state: FarmState, events: SimEvent[], index: number, coin: 
   state.coinsWorld.splice(index, 1)
 }
 
+function padPlots(state: FarmState): Exclude<PlotId, 'home'>[] {
+  const ids: Exclude<PlotId, 'home'>[] = []
+  for (const id of BASE_PLOT_IDS) {
+    if (id !== 'home') ids.push(id)
+  }
+  if (state.farmDoubled) {
+    for (const id of EXPAND_PLOT_IDS) ids.push(id)
+  }
+  return ids
+}
+
 function payPads(state: FarmState, events: SimEvent[], dt: number): void {
   let best: Exclude<PlotId, 'home'> | null = null
   let bestD: number = TUNE.padRadius
-  for (const id of BASE_PLOT_IDS) {
-    if (id === 'home') continue
+  for (const id of padPlots(state)) {
     if (state.plots[id].unlocked) continue
     const pad = PADS[id]
     const dist = Math.hypot(state.player.x - pad.x, state.player.z - pad.z)
@@ -1600,10 +1651,10 @@ export function wealth(state: FarmState): number {
 
 /** The pad the farmer is standing on, if it still needs coins. */
 export function activePad(state: FarmState): { id: Exclude<PlotId, 'home'>; paid: number; cost: number; near: boolean } | null {
-  let best: 'corn' | 'coop' | 'flowers' | 'berries' | 'pasture' | null = null
+  let best: Exclude<PlotId, 'home'> | null = null
   let bestD = 1.35
-  for (const id of BASE_PLOT_IDS) {
-    if (id === 'home' || state.plots[id].unlocked) continue
+  for (const id of padPlots(state)) {
+    if (state.plots[id].unlocked) continue
     const pad = PADS[id]
     const dist = Math.hypot(state.player.x - pad.x, state.player.z - pad.z)
     if (dist < bestD) {
