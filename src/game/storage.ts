@@ -1,4 +1,19 @@
 import {
+  BAKERY_COST,
+  DOCK_COST,
+  bakeryMaxLevel,
+  displayCap,
+  displayCount,
+  emptyDisplay,
+  emptyRecipes,
+  freshBakeryUpgrades,
+  freshTruckUpgrades,
+  truckMaxLevel,
+  type BakeryUpgradeLevels,
+  type TruckUpgradeLevels,
+} from './bakery'
+import { freshBakery, freshDock, freshTruck, syncBakers, truckRemainingNeed, type BakerState, type TruckLine } from './bakerySim'
+import {
   HELPER_CARRY,
   PLOTS,
   carryCap,
@@ -9,7 +24,19 @@ import {
   standCount,
   type UpgradeLevels,
 } from './economy'
-import { ITEM_IDS, PLOT_IDS, isItemId, isUpgradeId, type ItemId, type PlotId } from './types'
+import {
+  ITEM_IDS,
+  PLOT_IDS,
+  RECIPE_IDS,
+  isBakeryUpgradeId,
+  isItemId,
+  isRecipeId,
+  isTruckUpgradeId,
+  isUpgradeId,
+  type ItemId,
+  type PlotId,
+  type RecipeId,
+} from './types'
 import {
   ensureFarmLayout,
   freshState,
@@ -38,6 +65,12 @@ interface SaveFile {
   nextId: number
   farmDoubled: boolean
   won: boolean
+  act3Open: boolean
+  act3Announced: boolean
+  bakery: FarmState['bakery']
+  dock: FarmState['dock']
+  truck: FarmState['truck']
+  bakers: { id: string; x: number; z: number; yaw: number; carry: ItemId[]; baked: RecipeId[]; cooldown: number }[]
   player: { x: number; z: number; yaw: number; carry: ItemId[]; cooldown: number; movedOnce: boolean }
   plots: Record<PlotId, { paid: number; unlocked: boolean }>
   crops: { id: string; growth: number }[]
@@ -61,6 +94,40 @@ export function toSave(state: FarmState): SaveFile {
     nextId: state.nextId,
     farmDoubled: state.farmDoubled === true,
     won: state.won === true,
+    act3Open: state.act3Open === true,
+    act3Announced: state.act3Announced === true,
+    bakery: {
+      unlocked: state.bakery.unlocked === true,
+      paid: state.bakery.paid,
+      recipes: { ...state.bakery.recipes },
+      display: { ...state.bakery.display },
+      oven: { ...state.bakery.oven },
+      upgrades: { ...state.bakery.upgrades },
+    },
+    dock: {
+      unlocked: state.dock.unlocked === true,
+      paid: state.dock.paid,
+      upgrades: { ...state.dock.upgrades },
+    },
+    truck: {
+      phase: state.truck.phase,
+      x: state.truck.x,
+      z: state.truck.z,
+      cooldown: state.truck.cooldown,
+      timer: state.truck.timer,
+      expressLeft: state.truck.expressLeft,
+      order: state.truck.order.map((line) => ({ ...line })),
+      loadedValue: state.truck.loadedValue,
+    },
+    bakers: state.bakers.map((baker) => ({
+      id: baker.id,
+      x: baker.x,
+      z: baker.z,
+      yaw: baker.yaw,
+      carry: baker.carry.slice(),
+      baked: baker.baked.slice(),
+      cooldown: baker.cooldown,
+    })),
     player: {
       x: state.player.x,
       z: state.player.z,
@@ -109,7 +176,14 @@ export function fromSave(raw: unknown): FarmState {
   state.customerTimer = num(data.customerTimer, 0, 30, state.customerTimer)
   state.nextId = int(data.nextId, 1, 1_000_000_000, state.nextId)
   state.farmDoubled = data.farmDoubled === true
-  state.won = data.won === true
+  const legacyAct2Win = data.won === true && data.bakery == null && data.act3Open == null
+  state.won = data.won === true && !legacyAct2Win
+  state.act3Open = data.act3Open === true
+  state.act3Announced = data.act3Announced === true
+  state.bakery = readBakery(data.bakery)
+  state.dock = readDock(data.dock)
+  state.truck = readTruck(data.truck)
+  state.bakers = readBakers(data.bakers)
 
   if (data.player && typeof data.player === 'object') {
     state.player.x = num(data.player.x, -30, 30, state.player.x)
@@ -230,6 +304,16 @@ export function fromSave(raw: unknown): FarmState {
   const cap = carryCap(state.upgrades)
   state.player.carry = state.player.carry.slice(0, cap)
   syncHelpers(state)
+  syncBakers(state)
+  clampDisplay(state)
+  if (state.farmDoubled && PLOT_IDS.every((id) => state.plots[id].unlocked)) state.act3Open = true
+  if (!state.bakery.unlocked) {
+    state.bakery.recipes = emptyRecipes()
+    state.bakers = []
+  } else {
+    state.bakery.recipes.cornbread = true
+  }
+  if (!state.dock.unlocked) state.truck = freshTruck()
   return state
 }
 
@@ -289,6 +373,162 @@ function clampStand(state: FarmState): void {
       sum -= 1
     }
   }
+}
+
+function readBakery(value: unknown): FarmState['bakery'] {
+  const bakery = freshBakery()
+  if (!value || typeof value !== 'object') return bakery
+  const data = value as Partial<FarmState['bakery']>
+  bakery.unlocked = data.unlocked === true
+  bakery.paid = int(data.paid, 0, BAKERY_COST, bakery.unlocked ? BAKERY_COST : 0)
+  if (data.recipes && typeof data.recipes === 'object') {
+    for (const id of RECIPE_IDS) bakery.recipes[id] = (data.recipes as Record<string, unknown>)[id] === true
+  }
+  if (bakery.unlocked) bakery.recipes.cornbread = true
+  bakery.display = readDisplay(data.display)
+  bakery.upgrades = readBakeryUpgrades(data.upgrades)
+  if (data.oven && typeof data.oven === 'object') {
+    const oven = data.oven as Partial<FarmState['bakery']['oven']>
+    bakery.oven.recipe = isRecipeId(oven.recipe) ? oven.recipe : null
+    bakery.oven.remaining = num(oven.remaining, 0, 30, 0)
+    bakery.oven.duration = num(oven.duration, 0, 30, 0)
+    bakery.oven.ready = int(oven.ready, 0, 8, 0)
+    if (!bakery.oven.recipe) {
+      bakery.oven.remaining = 0
+      bakery.oven.ready = 0
+    }
+  }
+  if (!bakery.unlocked) {
+    bakery.paid = Math.min(bakery.paid, BAKERY_COST)
+    bakery.display = emptyDisplay()
+    bakery.oven = { recipe: null, remaining: 0, duration: 0, ready: 0 }
+    bakery.upgrades = freshBakeryUpgrades()
+  }
+  return bakery
+}
+
+function readDock(value: unknown): FarmState['dock'] {
+  const dock = freshDock()
+  if (!value || typeof value !== 'object') return dock
+  const data = value as Partial<FarmState['dock']>
+  dock.unlocked = data.unlocked === true
+  dock.paid = int(data.paid, 0, DOCK_COST, dock.unlocked ? DOCK_COST : 0)
+  dock.upgrades = readTruckUpgrades(data.upgrades)
+  if (!dock.unlocked) dock.upgrades = freshTruckUpgrades()
+  return dock
+}
+
+function readTruck(value: unknown): FarmState['truck'] {
+  const truck = freshTruck()
+  if (!value || typeof value !== 'object') return truck
+  const data = value as Partial<FarmState['truck']>
+  if (data.phase === 'away' || data.phase === 'arriving' || data.phase === 'parked' || data.phase === 'leaving') {
+    truck.phase = data.phase
+  }
+  truck.x = num(data.x, -12, 12, truck.x)
+  truck.z = num(data.z, -12, 12, truck.z)
+  truck.cooldown = num(data.cooldown, 0, 80, truck.cooldown)
+  truck.timer = num(data.timer, 0, 80, 0)
+  truck.expressLeft = num(data.expressLeft, 0, 80, 0)
+  truck.loadedValue = int(data.loadedValue, 0, 1_000_000, 0)
+  if (Array.isArray(data.order)) {
+    for (const entry of data.order) {
+      if (!entry || typeof entry !== 'object') continue
+      const line = entry as Partial<TruckLine>
+      if (line.kind !== 'raw' && line.kind !== 'baked') continue
+      if (line.kind === 'raw' && !isItemId(line.id)) continue
+      if (line.kind === 'baked' && !isRecipeId(line.id)) continue
+      if (!line.id) continue
+      truck.order.push({
+        kind: line.kind,
+        id: line.id,
+        need: int(line.need, 1, 40, 1),
+        got: int(line.got, 0, 40, 0),
+      })
+    }
+  }
+  return truck
+}
+
+function readBakers(value: unknown): BakerState[] {
+  const bakers: BakerState[] = []
+  if (!Array.isArray(value)) return bakers
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue
+    const baker = entry as Partial<BakerState>
+    bakers.push({
+      id: typeof baker.id === 'string' ? baker.id : `baker-${bakers.length}`,
+      x: num(baker.x, -30, 30, 0),
+      z: num(baker.z, -30, 30, 0),
+      yaw: num(baker.yaw, -20, 20, 0),
+      carry: itemList(baker.carry).slice(0, 8),
+      baked: recipeList(baker.baked).slice(0, 8),
+      cooldown: num(baker.cooldown, 0, 5, 0),
+      walk: 0,
+      moving: false,
+      stall: 0,
+      bestDist: 0,
+      aimX: num(baker.x, -30, 30, 0),
+      aimZ: num(baker.z, -30, 30, 0),
+      bypass: 0,
+      bypassX: 0,
+      bypassZ: 0,
+      stuck: 0,
+      job: { kind: 'idle', recipe: null },
+    })
+  }
+  return bakers
+}
+
+function readDisplay(value: unknown): Record<RecipeId, number> {
+  const display = emptyDisplay()
+  if (!value || typeof value !== 'object') return display
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isRecipeId(key)) continue
+    display[key] = int(entry, 0, 80, 0)
+  }
+  return display
+}
+
+function readBakeryUpgrades(value: unknown): BakeryUpgradeLevels {
+  const upgrades = freshBakeryUpgrades()
+  if (!value || typeof value !== 'object') return upgrades
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isBakeryUpgradeId(key)) continue
+    upgrades[key] = int(entry, 0, bakeryMaxLevel(key), 0)
+  }
+  return upgrades
+}
+
+function readTruckUpgrades(value: unknown): TruckUpgradeLevels {
+  const upgrades = freshTruckUpgrades()
+  if (!value || typeof value !== 'object') return upgrades
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isTruckUpgradeId(key)) continue
+    upgrades[key] = int(entry, 0, truckMaxLevel(key), 0)
+  }
+  return upgrades
+}
+
+function clampDisplay(state: FarmState): void {
+  let sum = displayCount(state.bakery.display)
+  const cap = displayCap(state.bakery.upgrades)
+  const reserved = truckRemainingNeed(state)
+  for (const id of [...RECIPE_IDS].reverse()) {
+    while (sum > cap && state.bakery.display[id] > (reserved[id] ?? 0)) {
+      state.bakery.display[id] -= 1
+      sum -= 1
+    }
+  }
+}
+
+function recipeList(value: unknown): RecipeId[] {
+  if (!Array.isArray(value)) return []
+  const items: RecipeId[] = []
+  for (const entry of value) {
+    if (isRecipeId(entry)) items.push(entry)
+  }
+  return items
 }
 
 function itemList(value: unknown): ItemId[] {

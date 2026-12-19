@@ -1,22 +1,30 @@
 import * as THREE from 'three'
+import { BAKERY_COST, DOCK_COST, RECIPES, displayBadgeText, displayCap } from './bakery'
+import { orderProgressText } from './bakerySim'
 import { PAD_LABEL, PLOTS, standBadgeText, standCap } from './economy'
 import {
   ANIMALS,
   ANIMALS_NORTH,
+  BAKERY_BODY,
+  BAKERY_PAD,
   BOARD,
   CASHIER_POINT,
   COOP_BODY,
   COOP_BODY_NORTH,
   CROPS,
   CROPS_NORTH,
+  DISPLAY_POINT,
+  DOCK_BODY,
+  DOCK_PAD,
   FEEDERS,
   PADS,
   SCARECROW,
   STAND_BODY,
+  TRUCK_PARK,
   fenceRect,
 } from './layout'
 import type { FarmState, SimEvent } from './sim'
-import { EXPAND_PLOT_IDS, ITEM_IDS, type ItemId, type PlotId } from './types'
+import { EXPAND_PLOT_IDS, ITEM_IDS, RECIPE_IDS, type GoodId, type ItemId, type PlotId, type RecipeId } from './types'
 
 const SKY = 0x9fd4f5
 
@@ -87,23 +95,41 @@ const STAND_SPOTS: readonly { x: number; y: number; z: number }[] = [
   { x: 1.12, y: 0.58, z: -0.76 },
 ]
 
-const ITEM_MAT: Record<ItemId, THREE.Material> = {
+const ITEM_MAT: Record<GoodId, THREE.Material> = {
   hay: new THREE.MeshLambertMaterial({ color: 0xf0c14a }),
   corn: new THREE.MeshLambertMaterial({ color: 0xf2c21b }),
   flower: new THREE.MeshLambertMaterial({ color: 0xf27caa }),
   berry: new THREE.MeshLambertMaterial({ color: 0xc23b78 }),
   egg: new THREE.MeshLambertMaterial({ color: 0xf6f1e6 }),
   milk: new THREE.MeshLambertMaterial({ color: 0xf7f7f5 }),
+  cornbread: new THREE.MeshLambertMaterial({ color: 0xe0b15a }),
+  berryTart: new THREE.MeshLambertMaterial({ color: 0xd45a86 }),
+  sweetCustard: new THREE.MeshLambertMaterial({ color: 0xf3e0a8 }),
+  countryPie: new THREE.MeshLambertMaterial({ color: 0xc9844a }),
+  harvestFeast: new THREE.MeshLambertMaterial({ color: 0xd9783a }),
 }
 
-const ITEM_GEO: Record<ItemId, THREE.BufferGeometry> = {
+const ITEM_GEO: Record<GoodId, THREE.BufferGeometry> = {
   hay: new THREE.BoxGeometry(0.22, 0.09, 0.16),
   corn: new THREE.CapsuleGeometry(0.07, 0.1, 3, 6),
   flower: new THREE.SphereGeometry(0.09, 8, 6),
   berry: new THREE.SphereGeometry(0.08, 8, 6),
   egg: new THREE.SphereGeometry(0.08, 8, 6),
   milk: new THREE.CylinderGeometry(0.05, 0.06, 0.16, 7),
+  cornbread: new THREE.BoxGeometry(0.2, 0.1, 0.14),
+  berryTart: new THREE.CylinderGeometry(0.1, 0.1, 0.06, 8),
+  sweetCustard: new THREE.CylinderGeometry(0.08, 0.09, 0.1, 8),
+  countryPie: new THREE.CylinderGeometry(0.12, 0.12, 0.07, 8),
+  harvestFeast: new THREE.BoxGeometry(0.22, 0.1, 0.16),
 }
+
+const DISPLAY_SPOTS: readonly { x: number; y: number; z: number }[] = [0, 1, 2].flatMap((row) =>
+  [0, 1, 2, 3].map((col) => ({
+    x: -0.36 + col * 0.24,
+    y: 0.42 + row * 0.2,
+    z: 0.08,
+  })),
+)
 
 export class World {
   readonly scene = new THREE.Scene()
@@ -112,6 +138,7 @@ export class World {
   private readonly sun: THREE.DirectionalLight
   private readonly player: Rig
   private readonly hands: Rig[]
+  private readonly bakers: Rig[]
   private readonly customers: Rig[]
   private readonly cashier: Rig
   private readonly crops = new Map<string, CropView>()
@@ -130,6 +157,18 @@ export class World {
   private fence: THREE.InstancedMesh | null = null
   private trees: THREE.Group[] = []
   private readonly standGoods: THREE.Mesh[] = []
+  private readonly displayGoods: THREE.Mesh[] = []
+  private bakery: THREE.Group
+  private displayCase: THREE.Group
+  private dock: THREE.Group
+  private truck: THREE.Group
+  private bakeryPad: THREE.Group
+  private dockPad: THREE.Group
+  private bakeryBadge: StandBadge
+  private truckBadge: StandBadge
+  private bakeryLabel = '\0'
+  private truckLabel = '\0'
+  private displayKey = ''
   private readonly focus = new THREE.Vector3(0.15, 0, -0.2)
   private readonly look = new THREE.Vector3()
   private readonly camGoal = new THREE.Vector3()
@@ -182,6 +221,19 @@ export class World {
     this.scene.add(buildStand())
     this.scene.add(buildBoard())
     this.scene.add(buildScarecrow())
+    this.bakery = buildBakery()
+    this.displayCase = buildDisplayCase()
+    this.dock = buildDock()
+    this.truck = buildTruck()
+    this.bakeryPad = buildBuyPad('bakery', BAKERY_PAD.x, BAKERY_PAD.z, 'Bakery', String(BAKERY_COST))
+    this.dockPad = buildBuyPad('dock', DOCK_PAD.x, DOCK_PAD.z, 'Loading Dock', String(DOCK_COST))
+    this.scene.add(this.bakery, this.displayCase, this.dock, this.truck, this.bakeryPad, this.dockPad)
+    this.bakery.visible = false
+    this.displayCase.visible = false
+    this.dock.visible = false
+    this.truck.visible = false
+    this.bakeryPad.visible = false
+    this.dockPad.visible = false
     this.coop = buildCoop(COOP_BODY.x, COOP_BODY.z)
     this.scene.add(this.coop)
     this.pasture = buildPasture(FEEDERS.pasture.x, FEEDERS.pasture.z, FEEDERS.coop.x, FEEDERS.coop.z)
@@ -193,6 +245,12 @@ export class World {
     this.scene.add(this.player.group)
     this.hands = [0x3c9a62, 0x2f8f7b, 0x6aaa3a].map((shirt) => {
       const rig = makePerson({ shirt, pants: 0x35543a, hat: 0xd8a24a, skin: 0xf0c3a0, pack: true, band: 0x2d6b2a })
+      rig.group.visible = false
+      this.scene.add(rig.group)
+      return rig
+    })
+    this.bakers = [0xf4efe4, 0xfff4dc, 0xf7e7c8].map((shirt) => {
+      const rig = makePerson({ shirt, pants: 0x6a4a32, hat: 0xf7f1e4, skin: 0xf0c3a0, pack: true, apron: 0xe8d2a8, tallHat: true })
       rig.group.visible = false
       this.scene.add(rig.group)
       return rig
@@ -220,6 +278,9 @@ export class World {
     const stand = this.scene.children.find((child) => child.name === 'stand')
     if (!stand) throw new Error('stand')
     this.standBadge = buildStandBadge(stand)
+    this.bakeryBadge = buildWorldBadge(this.bakery, 2.55)
+    this.truckBadge = buildWorldBadge(this.truck, 2.15)
+    this.buildDisplayGoods()
     this.resize()
   }
 
@@ -256,6 +317,7 @@ export class World {
     this.syncActors(state)
     this.syncCoins(state)
     this.syncStand(state)
+    this.syncBakeryWorld(state)
     this.syncAnimals(state)
     this.coop.visible = state.plots.coop.unlocked
     this.pasture.visible = state.plots.pasture.unlocked
@@ -312,6 +374,13 @@ export class World {
     } else if (event.type === 'expand') {
       this.clearFx()
       this.burst(0, 8.4, 0xf0b429, 10)
+    } else if (event.type === 'act3' || event.type === 'bakery' || event.type === 'dock' || event.type === 'festival') {
+      this.burst(event.type === 'dock' ? DOCK_BODY.x : BAKERY_BODY.x, event.type === 'dock' ? DOCK_BODY.z : BAKERY_BODY.z, 0xf0b429, 8)
+    } else if (event.type === 'bakeDone' || event.type === 'stockBake') {
+      this.burst(BAKERY_BODY.x, BAKERY_BODY.z, 0xe0b15a, 4)
+    } else if (event.type === 'truckDone' || event.type === 'truckTimeout') {
+      this.burst(TRUCK_PARK.x, TRUCK_PARK.z, 0xf0b429, 8)
+      if (event.value > 0) this.floatNote(DOCK_BODY.x, DOCK_BODY.z, `+${event.value}`)
     } else if (event.type === 'ready') {
       this.burst(event.x, event.z, event.item === 'egg' ? 0xf6f1e6 : 0xd7ecff, 3)
     }
@@ -361,6 +430,13 @@ export class World {
       placeRig(rig, helper.x, helper.z, helper.yaw, helper.walk, helper.moving, helper.carry, this.reduced)
     })
     for (let i = state.helpers.length; i < this.hands.length; i++) this.hands[i].group.visible = false
+    state.bakers.forEach((baker, index) => {
+      const rig = this.bakers[index]
+      if (!rig) return
+      rig.group.visible = true
+      placeRig(rig, baker.x, baker.z, baker.yaw, baker.walk, baker.moving, [...baker.carry, ...baker.baked], this.reduced)
+    })
+    for (let i = state.bakers.length; i < this.bakers.length; i++) this.bakers[i].group.visible = false
     state.customers.forEach((customer, index) => {
       const rig = this.customers[index]
       if (!rig) return
@@ -409,6 +485,68 @@ export class World {
     if (!label) return
     paintStandBadge(badge.ctx, label)
     badge.tex.needsUpdate = true
+  }
+
+  private syncBakeryWorld(state: FarmState): void {
+    const showAct3 = state.act3Open
+    this.bakery.visible = showAct3 && state.bakery.unlocked
+    this.displayCase.visible = showAct3 && state.bakery.unlocked
+    this.dock.visible = showAct3 && state.dock.unlocked
+    this.bakeryPad.visible = showAct3 && !state.bakery.unlocked
+    this.dockPad.visible = showAct3 && !state.dock.unlocked
+    this.truck.visible = state.dock.unlocked && state.truck.phase !== 'away'
+    if (this.truck.visible) {
+      this.truck.position.set(state.truck.x, 0, state.truck.z)
+      this.truck.rotation.y = state.truck.phase === 'leaving' ? Math.PI / 2 : -Math.PI / 2
+    }
+    paintPadSprite(this.bakeryPad, 'Bakery', state.bakery.paid > 0 ? `${state.bakery.paid}/${BAKERY_COST}` : String(BAKERY_COST))
+    paintPadSprite(this.dockPad, 'Loading Dock', state.dock.paid > 0 ? `${state.dock.paid}/${DOCK_COST}` : String(DOCK_COST))
+
+    const oven = state.bakery.oven
+    const ovenLabel = oven.recipe ? `Oven ${RECIPES[oven.recipe].name} ${Math.ceil(Math.max(0, oven.remaining))}s` : ''
+    const bakeryText = state.bakery.unlocked ? displayBadgeText(state.bakery.display, displayCap(state.bakery.upgrades), ovenLabel) : ''
+    if (bakeryText !== this.bakeryLabel) {
+      this.bakeryLabel = bakeryText
+      this.bakeryBadge.sprite.visible = bakeryText.length > 0
+      if (bakeryText) {
+        paintStandBadge(this.bakeryBadge.ctx, bakeryText)
+        this.bakeryBadge.tex.needsUpdate = true
+      }
+    }
+    const truckText = orderProgressText(state.truck)
+    if (truckText !== this.truckLabel) {
+      this.truckLabel = truckText
+      this.truckBadge.sprite.visible = truckText.length > 0 && this.truck.visible
+      if (truckText) {
+        paintStandBadge(this.truckBadge.ctx, truckText)
+        this.truckBadge.tex.needsUpdate = true
+      }
+    }
+
+    const key = RECIPE_IDS.map((id) => state.bakery.display[id] ?? 0).join(',')
+    if (key === this.displayKey) return
+    this.displayKey = key
+    const shown = visibleDisplayGoods(state.bakery.display, this.displayGoods.length)
+    this.displayGoods.forEach((mesh, index) => {
+      const item = shown[index]
+      mesh.visible = Boolean(item)
+      if (!item) return
+      const spot = DISPLAY_SPOTS[index] ?? DISPLAY_SPOTS[0]
+      mesh.geometry = ITEM_GEO[item]
+      mesh.material = ITEM_MAT[item]
+      mesh.scale.setScalar(1.35)
+      mesh.position.set(spot.x, spot.y, spot.z)
+    })
+  }
+
+  private buildDisplayGoods(): void {
+    for (let i = 0; i < DISPLAY_SPOTS.length; i++) {
+      const mesh = new THREE.Mesh(ITEM_GEO.cornbread, ITEM_MAT.cornbread)
+      mesh.visible = false
+      mesh.castShadow = true
+      this.displayCase.add(mesh)
+      this.displayGoods.push(mesh)
+    }
   }
 
   private syncAnimals(state: FarmState): void {
@@ -866,7 +1004,7 @@ function placeRig(
   yaw: number,
   walk: number,
   moving: boolean,
-  carry: readonly ItemId[],
+  carry: readonly GoodId[],
   reduced: boolean,
 ): void {
   rig.group.position.set(x, 0, z)
@@ -906,6 +1044,7 @@ function makePerson(opts: {
   pack: boolean
   apron?: number
   band?: number
+  tallHat?: boolean
 }): Rig {
   const group = new THREE.Group()
   const bob = new THREE.Group()
@@ -944,10 +1083,13 @@ function makePerson(opts: {
   eyeL.position.set(-0.07, 0.03, 0.17)
   eyeR.position.set(0.07, 0.03, 0.17)
   head.add(eyeL, eyeR)
-  const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.04, 12), lambert(opts.hat))
+  const brim = new THREE.Mesh(new THREE.CylinderGeometry(opts.tallHat ? 0.22 : 0.28, opts.tallHat ? 0.22 : 0.28, 0.04, 12), lambert(opts.hat))
   brim.position.y = 0.16
-  const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.16, 10), lambert(opts.hat))
-  crown.position.y = 0.24
+  const crown = new THREE.Mesh(
+    new THREE.CylinderGeometry(opts.tallHat ? 0.14 : 0.12, opts.tallHat ? 0.16 : 0.16, opts.tallHat ? 0.28 : 0.16, 10),
+    lambert(opts.hat),
+  )
+  crown.position.y = opts.tallHat ? 0.32 : 0.24
   head.add(brim, crown)
   if (opts.band) {
     const band = new THREE.Mesh(new THREE.CylinderGeometry(0.165, 0.165, 0.04, 10), lambert(opts.band))
@@ -1040,6 +1182,147 @@ function buildWeeds(): THREE.Group {
     group.add(blade)
   }
   return group
+}
+
+function buildBakery(): THREE.Group {
+  const group = new THREE.Group()
+  group.name = 'bakery'
+  group.position.set(BAKERY_BODY.x, 0, BAKERY_BODY.z)
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.55, 1.15, 1.25), lambert(0xf6e2c4))
+  body.position.y = 0.68
+  body.castShadow = true
+  body.receiveShadow = true
+  const roof = new THREE.Mesh(new THREE.ConeGeometry(1.2, 0.55, 4), lambert(0xc4543a))
+  roof.position.y = 1.48
+  roof.rotation.y = Math.PI / 4
+  roof.castShadow = true
+  const door = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.52, 0.06), lambert(0x7a4a28))
+  door.position.set(0, 0.34, 0.64)
+  const chimney = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.42, 0.18), lambert(0x8a5a32))
+  chimney.position.set(0.42, 1.55, -0.2)
+  const sign = signBoard('Bakery')
+  sign.position.set(0, 1.18, 0.66)
+  sign.scale.setScalar(0.72)
+  group.add(body, roof, door, chimney, sign)
+  return group
+}
+
+function buildDisplayCase(): THREE.Group {
+  const group = new THREE.Group()
+  group.name = 'display'
+  group.position.set(DISPLAY_POINT.x, 0, DISPLAY_POINT.z)
+  const base = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.55, 0.55), lambert(0xc9854a))
+  base.position.y = 0.32
+  base.castShadow = true
+  const glass = new THREE.Mesh(
+    new THREE.BoxGeometry(1.1, 0.42, 0.5),
+    new THREE.MeshLambertMaterial({ color: 0xd7f0ff, transparent: true, opacity: 0.28 }),
+  )
+  glass.position.y = 0.78
+  group.add(base, glass)
+  return group
+}
+
+function buildDock(): THREE.Group {
+  const group = new THREE.Group()
+  group.name = 'dock'
+  group.position.set(DOCK_BODY.x, 0, DOCK_BODY.z)
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.18, 1.05), lambert(0x8a5a32))
+  deck.position.y = 0.12
+  deck.castShadow = true
+  deck.receiveShadow = true
+  const postL = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.7, 0.1), lambert(0x7a4a28))
+  const postR = postL.clone()
+  postL.position.set(-0.52, 0.4, -0.38)
+  postR.position.set(0.52, 0.4, -0.38)
+  const sign = signBoard('Dock')
+  sign.position.set(0, 0.95, -0.2)
+  sign.scale.setScalar(0.62)
+  group.add(deck, postL, postR, sign)
+  return group
+}
+
+function buildTruck(): THREE.Group {
+  const group = new THREE.Group()
+  group.name = 'truck'
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.7, 0.78), lambert(0x3d8ebf))
+  body.position.y = 0.62
+  body.castShadow = true
+  const cab = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.55, 0.74), lambert(0xf0d36b))
+  cab.position.set(0.85, 0.55, 0)
+  cab.castShadow = true
+  const wheelGeo = new THREE.CylinderGeometry(0.16, 0.16, 0.12, 10)
+  for (const [x, z] of [[-0.45, 0.4], [0.45, 0.4], [-0.45, -0.4], [0.7, -0.4]] as const) {
+    const wheel = new THREE.Mesh(wheelGeo, lambert(0x2b2b2b))
+    wheel.rotation.z = Math.PI / 2
+    wheel.position.set(x, 0.18, z)
+    group.add(wheel)
+  }
+  group.add(body, cab)
+  return group
+}
+
+function buildBuyPad(name: string, x: number, z: number, title: string, cost: string): THREE.Group {
+  const group = new THREE.Group()
+  group.name = name
+  group.position.set(x, 0, z)
+  const disc = new THREE.Mesh(new THREE.CircleGeometry(0.72, 20), new THREE.MeshBasicMaterial({ color: 0x16351c, transparent: true, opacity: 0.35 }))
+  disc.rotation.x = -Math.PI / 2
+  disc.position.y = 0.07
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.62, 0.07, 8, 22), new THREE.MeshBasicMaterial({ color: 0xffd36a }))
+  ring.rotation.x = -Math.PI / 2
+  ring.position.y = 0.1
+  const canvas = document.createElement('canvas')
+  canvas.width = 256
+  canvas.height = 128
+  const ctx = canvas.getContext('2d')
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  if (ctx) paintPad(ctx, title, cost)
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
+  sprite.position.y = 1.15
+  sprite.scale.set(1.7, 0.85, 1)
+  sprite.name = 'label'
+  group.add(disc, ring, sprite)
+  group.userData.pad = { canvas, ctx, tex, title, label: `${title}|${cost}` }
+  return group
+}
+
+function paintPadSprite(group: THREE.Group, title: string, sub: string): void {
+  const pad = group.userData.pad as { ctx: CanvasRenderingContext2D | null; tex: THREE.CanvasTexture; label: string } | undefined
+  if (!pad?.ctx) return
+  const next = `${title}|${sub}`
+  if (pad.label === next) return
+  pad.label = next
+  paintPad(pad.ctx, title, sub)
+  pad.tex.needsUpdate = true
+}
+
+function buildWorldBadge(parent: THREE.Object3D, y: number): StandBadge {
+  const canvas = document.createElement('canvas')
+  canvas.width = BADGE_W
+  canvas.height = BADGE_H
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('world badge canvas')
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
+  sprite.position.set(0, y, 0)
+  sprite.scale.set(3.6, 3.6 * (BADGE_H / BADGE_W), 1)
+  sprite.visible = false
+  sprite.renderOrder = 2
+  parent.add(sprite)
+  return { sprite, canvas, ctx, tex }
+}
+
+function visibleDisplayGoods(display: Record<RecipeId, number>, limit: number): RecipeId[] {
+  const out: RecipeId[] = []
+  for (const id of RECIPE_IDS) {
+    const count = Math.min(display[id] ?? 0, limit - out.length)
+    for (let i = 0; i < count; i++) out.push(id)
+    if (out.length >= limit) break
+  }
+  return out
 }
 
 function buildStand(): THREE.Group {

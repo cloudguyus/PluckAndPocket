@@ -71,7 +71,38 @@ Hustle can be bought only after the first farmhand. Each farmhand carries 8 good
 | North berry row | 1,240 |
 | North cow pasture | 1,500 |
 
-You win once the farm is doubled, all 12 plots are open, and every upgrade is maxed. A winner banner offers Keep Farming or Play Again.
+Once the farm is doubled and all 12 plots are open, **Act 3: Bakery & Delivery Dock** unlocks. A winner banner now waits for the **Grand Harvest Festival**.
+
+## Act 3: Bakery and Delivery Truck
+
+The Bakery sits east of the stand. Buy it from the shop or its pad for 2,500 coins. Cornbread unlocks with the building. Walk up to the bakery to bake, or hire bakers. Baked goods sit on the Display Case and sell to walk-up customers for about 2.5–3× the raw ingredients.
+
+| Recipe | Ingredients | Sells for | Unlock |
+| --- | --- | --- | --- |
+| Cornbread | 2 corn + 1 egg | 55 | Comes with the Bakery |
+| Berry Tart | 2 berry + 1 egg | 62 | 900 |
+| Sweet Custard | 1 egg + 1 milk | 74 | 1,600 |
+| Country Pie | 2 berry + 1 egg + 1 milk | 108 | 2,600 |
+| Harvest Feast | 2 corn + 2 berry + 1 flower + 1 egg + 1 milk | 158 | 4,200 |
+
+The shop is split into **Farm**, **Bakery**, and **Truck** tabs.
+
+| Bakery upgrade | Levels | Effect | Costs |
+| --- | --- | --- | --- |
+| Bakers | 3 | 0, then 1, 2, or 3 bakers | 700, 1,500, 2,800 |
+| Oven Speed | 4 | Bake time 8.0s down to 2.2s | 640 … 3,600 |
+| Batch Size | 2 | 1, then 2, then 3 goods per bake | 1,100, 2,400 |
+| Display Case | 3 | Case holds 10, then 18, 28, 40 | 800, 1,600, 2,800 |
+
+The Loading Dock sits west of the stand, off the customer queue. Buy it for 3,000 coins. A delivery truck then parks with a timed wholesale order for unlocked crops and unlocked recipes. Stand on the dock, or let bakers load it. Filling the order pays a bulk bonus, plus an Express Bonus if the timer is still running.
+
+| Truck upgrade | Levels | Effect | Costs |
+| --- | --- | --- | --- |
+| Truck Size | 3 | 2, then 3, 4, 5 item lines | 900, 1,800, 3,200 |
+| Arrival Speed | 4 | Cooldown 42s down to 10s | 760 … 4,000 |
+| Express Bonus | 4 | Express multiplier 1.25 up to 2.15 | 820 … 4,400 |
+
+**Grand Harvest Festival** costs 25,000 coins and unlocks after the Bakery, every recipe, the Loading Dock, all 12 plots, and every farm, bakery, and truck upgrade is maxed. Buying it shows the winner banner, confetti, and fanfare.
 
 The visible stack on the farmer's back shows up to 16 items. The pocket counter shows the full count.
 
@@ -96,7 +127,7 @@ npm run preview   # serve dist/
 
 ## Save
 
-The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, whether the farmer has already walked, mute, whether the farm has been doubled, each north plot's unlock progress, and whether the farm has been won. Older saves that lack the new upgrade fields, `farmDoubled`, or `won` still load: missing upgrades start at 0, the farm stays the original size, and a win is not invented. An older doubled save that already opened the north plots keeps those plots open. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
+The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, whether the farmer has already walked, mute, whether the farm has been doubled, each north plot's unlock progress, Act 3 bakery/dock/truck progress, and whether the Grand Harvest Festival has been held. Older saves that lack the new upgrade fields, `farmDoubled`, `won`, or Act 3 fields still load: missing upgrades start at 0, the farm stays the original size, bakery and truck progress stay locked, and a win is not invented. An older doubled save that already opened all 12 plots keeps those plots open and can play Act 3. An older save that stored `won: true` from the Act 2 milestone is treated as Act 2 complete, not as the new festival finale. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
 
 ## Deploy on Vercel
 
@@ -125,6 +156,8 @@ The app is a static Vite build. No environment variables. [Lobshot](https://gith
 ```
 index.html              PWA metadata and the canvas shell
 src/game/economy.ts     prices, timings, upgrades
+src/game/bakery.ts      Act 3 recipes, bakery, and truck curves
+src/game/bakerySim.ts   baking, bakers, and delivery truck
 src/game/layout.ts      yard coordinates
 src/game/sim.ts         movement, growth, sales, helpers
 src/game/storage.ts     localStorage save
@@ -141,4 +174,5 @@ vercel.json             static build settings
 
 - This repo was checked in desktop Chrome, including a tall window, not on a physical iPhone.
 - The visible backpack shows the top 16 carried items. The counter is the full stack.
-- Farmhands walk around the stand, the coop, and the scarecrow. If a path stays blocked they step aside and take another job. They do not pick up coins. Until Auto-Bank is bought, you still walk stand coins home, which is the pocket part of the game.
+- Farmhands walk around the stand, the coop, the scarecrow, the bakery, and the dock. If a path stays blocked they step aside and take another job. They do not pick up coins. Until Auto-Bank is bought, you still walk stand coins home, which is the pocket part of the game.
+- Bakers use the same obstacle avoidance around the bakery, stand, and dock.

@@ -1,5 +1,9 @@
 export type ItemId = 'hay' | 'corn' | 'flower' | 'berry' | 'egg' | 'milk'
 
+export type RecipeId = 'cornbread' | 'berryTart' | 'sweetCustard' | 'countryPie' | 'harvestFeast'
+
+export type GoodId = ItemId | RecipeId
+
 export type CropKind = 'hay' | 'corn' | 'flower' | 'berry'
 
 export type PlotId =
@@ -32,9 +36,21 @@ export type UpgradeId =
   | 'autoBank'
   | 'advertise'
 
+export type BakeryUpgradeId = 'bakers' | 'ovenSpeed' | 'batchSize' | 'displayCase'
+
+export type TruckUpgradeId = 'truckSize' | 'arrivalSpeed' | 'expressBonus'
+
+export type ShopTab = 'farm' | 'bakery' | 'truck'
+
 export type AnimalKind = 'chicken' | 'cow'
 
 export const ITEM_IDS: readonly ItemId[] = ['hay', 'corn', 'flower', 'berry', 'egg', 'milk']
+
+export const RECIPE_IDS: readonly RecipeId[] = ['cornbread', 'berryTart', 'sweetCustard', 'countryPie', 'harvestFeast']
+
+export const BAKERY_UPGRADE_IDS: readonly BakeryUpgradeId[] = ['bakers', 'ovenSpeed', 'batchSize', 'displayCase']
+
+export const TRUCK_UPGRADE_IDS: readonly TruckUpgradeId[] = ['truckSize', 'arrivalSpeed', 'expressBonus']
 
 export const CROP_KINDS: readonly CropKind[] = ['hay', 'corn', 'flower', 'berry']
 
@@ -79,6 +95,22 @@ export const BASE_OF: Record<ExpandPlotId, BasePlotId> = {
 
 export function isItemId(value: unknown): value is ItemId {
   return typeof value === 'string' && (ITEM_IDS as readonly string[]).includes(value)
+}
+
+export function isRecipeId(value: unknown): value is RecipeId {
+  return typeof value === 'string' && (RECIPE_IDS as readonly string[]).includes(value)
+}
+
+export function isGoodId(value: unknown): value is GoodId {
+  return isItemId(value) || isRecipeId(value)
+}
+
+export function isBakeryUpgradeId(value: unknown): value is BakeryUpgradeId {
+  return typeof value === 'string' && (BAKERY_UPGRADE_IDS as readonly string[]).includes(value)
+}
+
+export function isTruckUpgradeId(value: unknown): value is TruckUpgradeId {
+  return typeof value === 'string' && (TRUCK_UPGRADE_IDS as readonly string[]).includes(value)
 }
 
 export function isPlotId(value: unknown): value is PlotId {

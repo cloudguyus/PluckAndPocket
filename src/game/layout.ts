@@ -50,6 +50,26 @@ export const HELPER_HOMES = [
   { x: 0.2, z: 0.6 },
 ] as const
 
+/** Bakery sits east of the stand, clear of the corn rows and the road queue. */
+export const BAKERY_BODY = { x: 3.62, z: -2.28, r: 0.82 }
+export const BAKERY_POINT = { x: 3.62, z: -1.28 }
+export const BAKERY_PAD = { x: 2.55, z: -1.55 }
+export const DISPLAY_POINT = { x: 3.62, z: -3.18 }
+export const BAKER_HOMES = [
+  { x: 2.35, z: -1.15 },
+  { x: 4.55, z: -1.2 },
+  { x: 2.55, z: -2.55 },
+] as const
+
+/** Loading dock sits west of the stand, off the customer queue and the flower beds. */
+export const DOCK_BODY = { x: -4.55, z: -3.42, r: 0.62 }
+export const DOCK_POINT = { x: -4.55, z: -2.55 }
+export const DOCK_PAD = { x: -3.45, z: -2.55 }
+export const TRUCK_PARK = { x: -4.85, z: -5.38 }
+export const TRUCK_ENTER = { x: -6.55, z: -5.38 }
+export const TRUCK_EXIT = { x: 6.55, z: -5.38 }
+export const TRUCK_BODY = { x: TRUCK_PARK.x, z: TRUCK_PARK.z, r: 0.92 }
+
 export const STARTER_COINS = [
   { x: 0.9, z: -1.05 },
   { x: 1.25, z: -0.5 },
@@ -168,10 +188,17 @@ export function animalsOf(doubled: boolean): readonly AnimalSpot[] {
   return doubled ? [...ANIMALS, ...ANIMALS_NORTH] : ANIMALS
 }
 
-export function obstaclesFor(unlocked: { coop: boolean; coop2?: boolean }): Obstacle[] {
+export function obstaclesFor(unlocked: {
+  coop: boolean
+  coop2?: boolean
+  bakery?: boolean
+  dock?: boolean
+}): Obstacle[] {
   const list: Obstacle[] = [STAND_BODY, { x: BOARD.x, z: BOARD.z, r: BOARD.r }, SCARECROW]
   if (unlocked.coop) list.push(COOP_BODY)
   if (unlocked.coop2) list.push(COOP_BODY_NORTH)
+  if (unlocked.bakery) list.push(BAKERY_BODY)
+  if (unlocked.dock) list.push(DOCK_BODY)
   return list
 }
 
