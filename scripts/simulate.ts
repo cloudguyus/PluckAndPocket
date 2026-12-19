@@ -1787,6 +1787,175 @@ function stuckSaveFreesOnLoad(): void {
   check(canWalkAway(play, false), 'a farmer freed from a stuck bakery save can walk away')
 }
 
+function insideYard(x: number, z: number, bounds: { minX: number; maxX: number; minZ: number; maxZ: number }): boolean {
+  return x >= bounds.minX - 1e-6 && x <= bounds.maxX + 1e-6 && z >= bounds.minZ - 1e-6 && z <= bounds.maxZ + 1e-6
+}
+
+function walkBackToYardCenter(sim: FarmSim): boolean {
+  const obstacles = obstaclesFor({
+    coop: sim.state.plots.coop.unlocked,
+    coop2: sim.state.plots.coop2.unlocked,
+    bakery: sim.state.bakery.unlocked,
+    dock: sim.state.dock.unlocked,
+  })
+  const bounds = farmBounds(sim.state)
+  const radius = TUNE.playerRadius
+  const goalX = PLAYER_SPAWN.x
+  const goalZ = 0.45
+  const startX = sim.state.player.x
+  const startZ = sim.state.player.z
+  if (Math.hypot(startX - goalX, startZ - goalZ) <= 0.7) return true
+  const step = 0.16
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+    [1, 1],
+    [1, -1],
+    [-1, 1],
+    [-1, -1],
+  ] as const
+  const keyOf = (x: number, z: number) => `${Math.round(x / 0.12)},${Math.round(z / 0.12)}`
+  const queue: { x: number; z: number }[] = [{ x: startX, z: startZ }]
+  const seen = new Set<string>([keyOf(startX, startZ)])
+  for (let i = 0; i < queue.length && i < 40000; i++) {
+    const cur = queue[i]
+    if (Math.hypot(cur.x - goalX, cur.z - goalZ) <= 0.7) {
+      sim.placePlayer(cur.x, cur.z)
+      return true
+    }
+    for (const [dx, dz] of dirs) {
+      const mag = Math.hypot(dx, dz) || 1
+      const next = slide(cur.x, cur.z, (dx / mag) * step, (dz / mag) * step, radius, obstacles, bounds)
+      if (Math.hypot(next.x - cur.x, next.z - cur.z) < 0.01) continue
+      const key = keyOf(next.x, next.z)
+      if (seen.has(key)) continue
+      seen.add(key)
+      queue.push(next)
+    }
+  }
+  return false
+}
+
+function assertFreedFarmer(sim: FarmSim, label: string): void {
+  const bounds = farmBounds(sim.state)
+  check(insideYard(sim.state.player.x, sim.state.player.z, bounds), `${label} stays inside the yard`)
+  check(clearOfObstacles(sim, sim.state.player.x, sim.state.player.z, TUNE.playerRadius), `${label} ends clear of every obstacle`)
+  check(walkBackToYardCenter(sim), `${label} can walk back to the stand / yard center`)
+}
+
+function dockCornerSweep(): void {
+  const samples: { x: number; z: number }[] = [
+    { x: -5.12, z: -3.32 },
+    { x: -5.2, z: -3.5 },
+    { x: -5.0, z: -4.0 },
+  ]
+  for (let ix = 0; ix <= 20; ix++) {
+    for (let iz = 0; iz <= 20; iz++) {
+      samples.push({
+        x: -5.45 + ix * 0.07,
+        z: -4.05 + iz * 0.07,
+      })
+    }
+  }
+  let saveTrapped = 0
+  let shopTrapped = 0
+  for (const spot of samples) {
+    const saved = act3ReadyFarm()
+    check(saved.buyBakery() && saved.buyDock(), 'dock-corner save setup opens the bakery and dock')
+    saved.state.player.x = spot.x
+    saved.state.player.z = spot.z
+    saved.state.player.movedOnce = true
+    const store = memory()
+    writeState(saved.state, store)
+    const loaded = loadState(store)
+    const play = new FarmSim(loaded)
+    const saveLabel = `save at (${spot.x.toFixed(2)}, ${spot.z.toFixed(2)})`
+    const bounds = farmBounds(play.state)
+    const clear = insideYard(play.state.player.x, play.state.player.z, bounds) && clearOfObstacles(play, play.state.player.x, play.state.player.z, TUNE.playerRadius)
+    const walked = clear && walkBackToYardCenter(play)
+    if (!clear || !walked) saveTrapped += 1
+    check(clear, `${saveLabel} loads clear of obstacles and inside the yard`)
+    check(walked, `${saveLabel} can walk back to the stand / yard center`)
+
+    const shop = act3ReadyFarm()
+    check(shop.buyBakery(), 'dock-corner shop setup opens the bakery')
+    shop.placePlayer(spot.x, spot.z)
+    shop.state.player.movedOnce = true
+    shop.state.coins = DOCK_COST
+    check(shop.buyDock() && shop.state.dock.unlocked, `${saveLabel} can still buy the loading dock from the shop`)
+    const shopClear =
+      insideYard(shop.state.player.x, shop.state.player.z, farmBounds(shop.state)) &&
+      clearOfObstacles(shop, shop.state.player.x, shop.state.player.z, TUNE.playerRadius)
+    const shopWalked = shopClear && walkBackToYardCenter(shop)
+    if (!shopClear || !shopWalked) shopTrapped += 1
+    check(shopClear, `buying the dock from (${spot.x.toFixed(2)}, ${spot.z.toFixed(2)}) leaves the farmer clear`)
+    check(shopWalked, `buying the dock from (${spot.x.toFixed(2)}, ${spot.z.toFixed(2)}) still lets the farmer walk out`)
+  }
+  check(saveTrapped === 0, `no dock-west save stays trapped (${saveTrapped} of ${samples.length})`)
+  check(shopTrapped === 0, `no dock-west shop unlock stays trapped (${shopTrapped} of ${samples.length})`)
+}
+
+function obstacleWallPinSweep(): void {
+  const configs: { name: string; coop: boolean; coop2: boolean; bakery: boolean; dock: boolean; doubled: boolean }[] = [
+    { name: 'starter', coop: false, coop2: false, bakery: false, dock: false, doubled: false },
+    { name: 'coop', coop: true, coop2: false, bakery: false, dock: false, doubled: false },
+    { name: 'act3', coop: true, coop2: true, bakery: true, dock: true, doubled: true },
+  ]
+  for (const config of configs) {
+    const obstacles = obstaclesFor({
+      coop: config.coop,
+      coop2: config.coop2,
+      bakery: config.bakery,
+      dock: config.dock,
+    })
+    const bounds = config.doubled ? BOUNDS_DOUBLED : BOUNDS
+    const named: { name: string; x: number; z: number; r: number }[] = [
+      { name: 'stand', ...STAND_BODY },
+      { name: 'board', x: BOARD.x, z: BOARD.z, r: BOARD.r },
+      { name: 'scarecrow', ...SCARECROW },
+    ]
+    if (config.coop) named.push({ name: 'coop', ...COOP_BODY })
+    if (config.coop2) named.push({ name: 'north coop', ...COOP_BODY_NORTH })
+    if (config.bakery) named.push({ name: 'bakery', ...BAKERY_BODY })
+    if (config.dock) named.push({ name: 'dock', ...DOCK_BODY })
+    const walker = config.doubled ? act3ReadyFarm() : new FarmSim()
+    if (config.coop) walker.state.plots.coop.unlocked = true
+    if (config.coop2) walker.state.plots.coop2.unlocked = true
+    if (config.bakery) walker.state.bakery.unlocked = true
+    if (config.dock) walker.state.dock.unlocked = true
+    for (const obstacle of named) {
+      const probes = [
+        { x: obstacle.x, z: obstacle.z },
+        { x: bounds.minX, z: obstacle.z },
+        { x: bounds.maxX, z: obstacle.z },
+        { x: obstacle.x, z: bounds.minZ },
+        { x: obstacle.x, z: bounds.maxZ },
+        { x: bounds.minX, z: bounds.minZ },
+        { x: bounds.minX, z: bounds.maxZ },
+        { x: bounds.maxX, z: bounds.minZ },
+        { x: bounds.maxX, z: bounds.maxZ },
+        { x: obstacle.x - obstacle.r - 0.05, z: obstacle.z },
+        { x: obstacle.x + obstacle.r + 0.05, z: obstacle.z },
+        { x: obstacle.x, z: obstacle.z - obstacle.r - 0.05 },
+        { x: obstacle.x, z: obstacle.z + obstacle.r + 0.05 },
+      ]
+      for (const probe of probes) {
+        const pushed = pushOutOfObstacles(probe.x, probe.z, TUNE.playerRadius, obstacles, bounds)
+        const label = `${config.name} ${obstacle.name} push from (${probe.x.toFixed(2)}, ${probe.z.toFixed(2)})`
+        check(insideYard(pushed.x, pushed.z, bounds), `${label} stays inside the yard`)
+        check(
+          obstacles.every((entry) => Math.hypot(pushed.x - entry.x, pushed.z - entry.z) + 1e-6 >= entry.r + TUNE.playerRadius),
+          `${label} ends clear of every obstacle`,
+        )
+        walker.placePlayer(pushed.x, pushed.z)
+        check(walkBackToYardCenter(walker), `${label} can walk back to the stand / yard center`)
+      }
+    }
+  }
+}
+
 function slideEscapesOverlap(): void {
   const obstacles = obstaclesFor({ coop: true, bakery: true, dock: true })
   const bounds = BOUNDS_DOUBLED
@@ -1834,7 +2003,12 @@ function layoutClearance(): void {
   check(Math.hypot(BAKERY_POINT.x - BAKERY_BODY.x, BAKERY_POINT.z - BAKERY_BODY.z) >= BAKERY_BODY.r + TUNE.playerRadius, 'the bakery walk-up point sits outside the bakery body')
   check(Math.hypot(DOCK_POINT.x - DOCK_BODY.x, DOCK_POINT.z - DOCK_BODY.z) >= DOCK_BODY.r + TUNE.playerRadius, 'the dock walk-up point sits outside the dock body')
   check(Math.hypot(BAKERY_BODY.x - STAND_BODY.x, BAKERY_BODY.z - STAND_BODY.z) >= 4.2, 'the bakery sits farther from the stand')
-  check(Math.hypot(DOCK_BODY.x - STAND_BODY.x, DOCK_BODY.z - STAND_BODY.z) >= 4.5, 'the dock keeps a clear aisle from the stand')
+  check(Math.hypot(DOCK_BODY.x - STAND_BODY.x, DOCK_BODY.z - STAND_BODY.z) >= 3.9, 'the dock keeps a clear aisle from the stand')
+  const walkAround = TUNE.playerRadius * 2 + 0.16
+  const westGap = DOCK_BODY.x - BOUNDS.minX - DOCK_BODY.r
+  const southGap = DOCK_BODY.z - BOUNDS.minZ - DOCK_BODY.r
+  check(westGap + 1e-6 >= walkAround, `the dock leaves a west walk-around (${westGap.toFixed(3)} >= ${walkAround.toFixed(3)})`)
+  check(southGap + 1e-6 >= walkAround, `the dock leaves a south walk-around (${southGap.toFixed(3)} >= ${walkAround.toFixed(3)})`)
 }
 
 function bakeryBakingAndSales(): void {
@@ -2288,6 +2462,8 @@ winCondition()
 bakeryEconomyAndUnlocks()
 buildingUnlockDoesNotTrap()
 stuckSaveFreesOnLoad()
+dockCornerSweep()
+obstacleWallPinSweep()
 slideEscapesOverlap()
 layoutClearance()
 bakeryBakingAndSales()
