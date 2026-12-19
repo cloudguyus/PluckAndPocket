@@ -1,4 +1,5 @@
 import {
+  DOUBLE_FARM_COST,
   FEED_NEED,
   GROW_SECONDS,
   HELPER_CARRY,
@@ -8,7 +9,10 @@ import {
   SELL,
   acceptsFeed,
   applyUpgrade,
+  autoBankOn,
+  basePlotsOpen,
   carryCap,
+  checkoutWait,
   customerCap,
   emptyStand,
   freshUpgrades,
@@ -22,16 +26,17 @@ import {
   standCap,
   standCount,
   topStock,
+  upgradesMaxed,
   type UpgradeLevels,
 } from './economy'
 import {
   ANIMALS,
-  BOUNDS,
+  ANIMALS_NORTH,
   COIN_SPILL,
   CROPS,
+  CROPS_NORTH,
   CUSTOMER_ROAD,
   CUSTOMER_SPAWN_Z,
-  customerSlot,
   FEEDERS,
   HELPER_HOMES,
   PADS,
@@ -39,12 +44,19 @@ import {
   STAND_BODY,
   STAND_POINT,
   STARTER_COINS,
+  boundsOf,
+  customerSlot,
   obstaclesFor,
+  type FarmBounds,
   type Obstacle,
 } from './layout'
 import {
+  BASE_PLOT_IDS,
+  EXPAND_PLOT_IDS,
   ITEM_IDS,
   PLOT_IDS,
+  isAnimalPlot,
+  isCropPlot,
   type AnimalKind,
   type ItemId,
   type PlotId,
@@ -68,7 +80,15 @@ export const TUNE = {
   customerRadius: 0.28,
   coinCap: 56,
   gravity: 14,
+  autoBankRadius: 2.8,
 } as const
+
+export type HelperJobKind = 'idle' | 'harvestPlot' | 'unloadStand' | 'feedPen' | 'collectPen'
+
+export interface HelperJob {
+  kind: HelperJobKind
+  plot: PlotId | null
+}
 
 export interface CropState {
   id: string
@@ -109,6 +129,9 @@ export interface HelperState {
   bypass: number
   bypassX: number
   bypassZ: number
+  /** Seconds spent barely moving while a travel target is still ahead. */
+  stuck: number
+  job: HelperJob
 }
 
 export interface CustomerState {
@@ -150,6 +173,7 @@ export interface FarmState {
   payAcc: number
   customerTimer: number
   nextId: number
+  farmDoubled: boolean
   player: {
     x: number
     z: number
@@ -179,12 +203,35 @@ export type SimEvent =
   | { type: 'pickup'; x: number; z: number; item: ItemId; animalId: string }
   | { type: 'buy'; x: number; z: number; item: ItemId; value: number }
   | { type: 'coin'; x: number; z: number; value: number }
+  | { type: 'bank'; x: number; z: number; value: number }
   | { type: 'unlock'; plot: PlotId; x: number; z: number }
   | { type: 'upgrade'; id: UpgradeId }
   | { type: 'pay'; x: number; z: number }
   | { type: 'ready'; x: number; z: number; item: ItemId }
+  | { type: 'expand' }
 
 const EVENT_CAP = 80
+
+function emptyPlots(): FarmState['plots'] {
+  return {
+    home: { paid: 0, unlocked: true },
+    corn: { paid: 0, unlocked: false },
+    coop: { paid: 0, unlocked: false },
+    flowers: { paid: 0, unlocked: false },
+    berries: { paid: 0, unlocked: false },
+    pasture: { paid: 0, unlocked: false },
+    home2: { paid: 0, unlocked: false },
+    corn2: { paid: 0, unlocked: false },
+    coop2: { paid: 0, unlocked: false },
+    flowers2: { paid: 0, unlocked: false },
+    berries2: { paid: 0, unlocked: false },
+    pasture2: { paid: 0, unlocked: false },
+  }
+}
+
+function idleJob(): HelperJob {
+  return { kind: 'idle', plot: null }
+}
 
 export function freshState(): FarmState {
   const state: FarmState = {
@@ -194,6 +241,7 @@ export function freshState(): FarmState {
     payAcc: 0,
     customerTimer: 0.4,
     nextId: 1,
+    farmDoubled: false,
     player: {
       x: PLAYER_SPAWN.x,
       z: PLAYER_SPAWN.z,
@@ -204,14 +252,7 @@ export function freshState(): FarmState {
       moving: false,
       movedOnce: false,
     },
-    plots: {
-      home: { paid: 0, unlocked: true },
-      corn: { paid: 0, unlocked: false },
-      coop: { paid: 0, unlocked: false },
-      flowers: { paid: 0, unlocked: false },
-      berries: { paid: 0, unlocked: false },
-      pasture: { paid: 0, unlocked: false },
-    },
+    plots: emptyPlots(),
     crops: CROPS.map((crop) => ({ ...crop })),
     animals: ANIMALS.map((animal) => ({ ...animal, feed: 0, timer: 0, ready: false })),
     helpers: [],
@@ -243,6 +284,7 @@ export class FarmSim {
 
   constructor(state?: FarmState) {
     this.state = state ?? freshState()
+    ensureFarmLayout(this.state)
   }
 
   placePlayer(x: number, z: number): void {
@@ -261,6 +303,7 @@ export class FarmSim {
     helpers(state, this.events, dt)
     customers(state, this.events, dt)
     coins(state, this.events, dt)
+    if (autoBankOn(state.upgrades)) sweepStandCoins(state, this.events)
     if (this.events.length > EVENT_CAP) this.events.splice(0, this.events.length - EVENT_CAP)
   }
 
@@ -276,8 +319,62 @@ export class FarmSim {
     this.state.coins = next
     syncHelpers(this.state)
     this.events.push({ type: 'upgrade', id })
+    if (id === 'autoBank') sweepStandCoins(this.state, this.events)
     return true
   }
+
+  doubleFarm(): boolean {
+    const gate = doubleFarmBlock(this.state)
+    if (!gate.ok) return false
+    this.state.coins -= DOUBLE_FARM_COST
+    applyDoubleFarm(this.state)
+    this.events.push({ type: 'expand' })
+    return true
+  }
+}
+
+export function doubleFarmBlock(state: FarmState): { ok: boolean; reason: string } {
+  if (state.farmDoubled) return { ok: false, reason: 'Farm already doubled' }
+  if (!basePlotsOpen(state.plots)) return { ok: false, reason: 'Open every plot and pen' }
+  if (!upgradesMaxed(state.upgrades)) return { ok: false, reason: 'Max every upgrade' }
+  if (state.coins < DOUBLE_FARM_COST) return { ok: false, reason: 'Need 10,000 coins' }
+  return { ok: true, reason: 'Double the Farm' }
+}
+
+export function applyDoubleFarm(state: FarmState): void {
+  state.farmDoubled = true
+  for (const id of EXPAND_PLOT_IDS) {
+    state.plots[id].unlocked = true
+    state.plots[id].paid = 0
+  }
+  ensureFarmLayout(state)
+}
+
+export function ensureFarmLayout(state: FarmState): void {
+  if (!state.farmDoubled) {
+    state.crops = state.crops.filter((crop) => CROPS.some((spot) => spot.id === crop.id))
+    state.animals = state.animals.filter((animal) => ANIMALS.some((spot) => spot.id === animal.id))
+    for (const id of EXPAND_PLOT_IDS) {
+      state.plots[id].unlocked = false
+      state.plots[id].paid = 0
+    }
+    return
+  }
+  for (const id of EXPAND_PLOT_IDS) {
+    state.plots[id].unlocked = true
+  }
+  for (const spot of CROPS_NORTH) {
+    if (!state.crops.some((crop) => crop.id === spot.id)) state.crops.push({ ...spot })
+  }
+  for (const spot of ANIMALS_NORTH) {
+    if (!state.animals.some((animal) => animal.id === spot.id)) {
+      state.animals.push({ ...spot, feed: 0, timer: 0, ready: false })
+    }
+  }
+}
+
+export function farmBounds(state: FarmState): FarmBounds {
+  return boundsOf(state.farmDoubled)
 }
 
 export function syncHelpers(state: FarmState): void {
@@ -301,6 +398,8 @@ export function syncHelpers(state: FarmState): void {
       bypass: 0,
       bypassX: home.x,
       bypassZ: home.z,
+      stuck: 0,
+      job: idleJob(),
     })
   }
   while (state.helpers.length > want) {
@@ -350,7 +449,7 @@ function movePlayer(state: FarmState, intentX: number, intentZ: number, dt: numb
   const beforeZ = player.z
   if (ix !== 0 || iz !== 0) {
     const step = moveSpeed(state.upgrades) * Math.min(1, Math.hypot(ix, iz)) * dt
-    const moved = slide(player.x, player.z, ix * step, iz * step, TUNE.playerRadius, blocks(state), BOUNDS)
+    const moved = slide(player.x, player.z, ix * step, iz * step, TUNE.playerRadius, blocks(state), farmBounds(state))
     player.x = moved.x
     player.z = moved.z
     player.yaw = lerpAngle(player.yaw, Math.atan2(ix, iz), 1 - Math.exp(-14 * dt))
@@ -379,6 +478,7 @@ function helpers(state: FarmState, events: SimEvent[], dt: number): void {
   const action = helperActionInterval(state.upgrades)
   state.helpers.forEach((helper, index) => {
     helper.cooldown = Math.max(0, helper.cooldown - dt)
+    refreshHelperJob(state, helper, index)
     const target = helperTarget(state, helper)
     if (!target) {
       helper.bypass = 0
@@ -398,11 +498,11 @@ function helpers(state: FarmState, events: SimEvent[], dt: number): void {
     if (target.act === 'stock') {
       tryStock(state, helper, TUNE.stockRadius + 0.3, action * 0.55, events)
     } else if (target.act === 'feed') {
-      tryFeed(state, helper, TUNE.feederRadius + 0.2, action, events)
+      tryFeed(state, helper, TUNE.feederRadius + 0.2, action, events, helper.job.plot)
     } else if (target.act === 'pickup') {
-      tryPickup(state, helper, TUNE.helperPickupRadius, action, events)
+      tryPickup(state, helper, TUNE.helperPickupRadius, action, events, helper.job.plot)
     } else {
-      tryHarvest(state, helper, TUNE.helperHarvestRadius, HELPER_CARRY, action, events)
+      tryHarvest(state, helper, TUNE.helperHarvestRadius, HELPER_CARRY, action, events, helper.job.plot)
     }
   })
 }
@@ -414,23 +514,179 @@ interface ActTarget {
   act: 'harvest' | 'pickup' | 'feed' | 'stock'
 }
 
+function refreshHelperJob(state: FarmState, helper: HelperState, index: number): void {
+  if (jobStillValid(state, helper)) return
+  helper.job = pickHelperJob(state, helper, index)
+}
+
+function jobStillValid(state: FarmState, helper: HelperState): boolean {
+  const job = helper.job
+  if (job.kind === 'unloadStand') {
+    if (helper.carry.length === 0) return false
+    return standCount(state.stand) < standCap(state.upgrades)
+  }
+  if (job.kind === 'harvestPlot' && job.plot) {
+    if (helper.carry.length >= HELPER_CARRY) return false
+    if (plotClaimedByOther(state, helper, job.plot)) return false
+    return plotHasHarvestWork(state, job.plot)
+  }
+  if (job.kind === 'feedPen' && job.plot && isAnimalPlot(job.plot)) {
+    return penNeedsFeed(state, job.plot, helper.carry)
+  }
+  if (job.kind === 'collectPen' && job.plot) {
+    if (helper.carry.length >= HELPER_CARRY) return false
+    return penHasReady(state, job.plot)
+  }
+  return false
+}
+
+function pickHelperJob(state: FarmState, helper: HelperState, index: number): HelperJob {
+  if (helper.carry.length >= HELPER_CARRY && standCount(state.stand) < standCap(state.upgrades)) {
+    return { kind: 'unloadStand', plot: null }
+  }
+  if (
+    helper.job.kind === 'harvestPlot' &&
+    helper.job.plot &&
+    helper.carry.length < HELPER_CARRY &&
+    plotHasHarvestWork(state, helper.job.plot) &&
+    !plotClaimedByOther(state, helper, helper.job.plot)
+  ) {
+    return helper.job
+  }
+  const feedPlot = nextFeedPen(state, helper, index)
+  if (feedPlot) return { kind: 'feedPen', plot: feedPlot }
+  if (helper.carry.length > 0 && standCount(state.stand) < standCap(state.upgrades)) {
+    return { kind: 'unloadStand', plot: null }
+  }
+  const collectPlot = nextCollectPen(state, helper, index)
+  if (collectPlot && helper.carry.length < HELPER_CARRY) return { kind: 'collectPen', plot: collectPlot }
+  const harvestPlot = nextHarvestPlot(state, helper, index)
+  if (harvestPlot && helper.carry.length < HELPER_CARRY) return { kind: 'harvestPlot', plot: harvestPlot }
+  return idleJob()
+}
+
 function helperTarget(state: FarmState, helper: HelperState): ActTarget | null {
-  const needy = nearestNeedy(state, helper.x, helper.z, helper.carry)
-  if (needy && carryHasFeed(helper.carry, needy.kind)) {
-    const spot = feederFor(needy.plot)
-    if (spot) return { x: spot.x, z: spot.z, arrive: 0.45, act: 'feed' }
-  }
-  if (helper.carry.length >= HELPER_CARRY) {
+  const job = helper.job
+  if (job.kind === 'unloadStand') {
     return { x: STAND_POINT.x, z: STAND_POINT.z, arrive: 0.55, act: 'stock' }
   }
-  const ready = nearestReady(state, helper.x, helper.z)
-  if (ready) return { x: ready.x, z: ready.z, arrive: 0.45, act: 'pickup' }
-  const ripe = nearestRipe(state, helper.x, helper.z)
-  if (ripe) return { x: ripe.x, z: ripe.z, arrive: TUNE.helperArrive, act: 'harvest' }
-  if (helper.carry.length > 0) {
-    return { x: STAND_POINT.x, z: STAND_POINT.z, arrive: 0.55, act: 'stock' }
+  if (job.kind === 'feedPen' && job.plot && isAnimalPlot(job.plot)) {
+    const spot = FEEDERS[job.plot]
+    return { x: spot.x, z: spot.z, arrive: 0.45, act: 'feed' }
+  }
+  if (job.kind === 'collectPen' && job.plot) {
+    const ready = nearestReadyOnPlot(state, helper.x, helper.z, job.plot)
+    if (ready) return { x: ready.x, z: ready.z, arrive: 0.45, act: 'pickup' }
+  }
+  if (job.kind === 'harvestPlot' && job.plot) {
+    const ripe = nearestRipeOnPlot(state, helper.x, helper.z, job.plot)
+    if (ripe) return { x: ripe.x, z: ripe.z, arrive: TUNE.helperArrive, act: 'harvest' }
+    const wait = plotWaitPoint(state, job.plot)
+    if (wait) return { x: wait.x, z: wait.z, arrive: 0.55, act: 'harvest' }
   }
   return null
+}
+
+function plotHasHarvestWork(state: FarmState, plot: PlotId): boolean {
+  if (!state.plots[plot]?.unlocked) return false
+  return state.crops.some((crop) => crop.plot === plot && cropRipensSoon(crop))
+}
+
+function cropRipensSoon(crop: CropState): boolean {
+  if (crop.growth >= 1) return true
+  if (crop.growth <= 0) return false
+  return (1 - crop.growth) * GROW_SECONDS[crop.kind] <= 3.6
+}
+
+function plotClaimedByOther(state: FarmState, helper: HelperState, plot: PlotId): boolean {
+  return state.helpers.some((other) => other !== helper && other.job.kind === 'harvestPlot' && other.job.plot === plot)
+}
+
+function plotWaitPoint(state: FarmState, plot: PlotId): { x: number; z: number } | null {
+  let x = 0
+  let z = 0
+  let n = 0
+  for (const crop of state.crops) {
+    if (crop.plot !== plot) continue
+    x += crop.x
+    z += crop.z
+    n += 1
+  }
+  if (n === 0) return null
+  return { x: x / n, z: z / n }
+}
+
+function plotHasRipe(state: FarmState, plot: PlotId): boolean {
+  if (!state.plots[plot]?.unlocked) return false
+  return state.crops.some((crop) => crop.plot === plot && crop.growth >= 1)
+}
+
+function penHasReady(state: FarmState, plot: PlotId): boolean {
+  if (!state.plots[plot]?.unlocked) return false
+  return state.animals.some((animal) => animal.plot === plot && animal.ready)
+}
+
+function penNeedsFeed(state: FarmState, plot: PlotId, carry: readonly ItemId[]): boolean {
+  if (!state.plots[plot]?.unlocked) return false
+  return state.animals.some((animal) => {
+    if (animal.plot !== plot || animal.ready) return false
+    if (animal.feed >= FEED_NEED[animal.kind]) return false
+    return carryHasFeed(carry, animal.kind)
+  })
+}
+
+function cropPlots(state: FarmState): PlotId[] {
+  return PLOT_IDS.filter((id) => isCropPlot(id) && state.plots[id].unlocked)
+}
+
+function animalPlots(state: FarmState): PlotId[] {
+  return PLOT_IDS.filter((id) => isAnimalPlot(id) && state.plots[id].unlocked)
+}
+
+function nextHarvestPlot(state: FarmState, helper: HelperState, index: number): PlotId | null {
+  const open = cropPlots(state).filter((plot) => plotHasHarvestWork(state, plot) && !plotClaimedByOther(state, helper, plot))
+  const ripePlots = open.filter((plot) => plotHasRipe(state, plot))
+  const plots = ripePlots.length > 0 ? ripePlots : open
+  if (plots.length === 0) return null
+  const start = index % plots.length
+  const ordered = [...plots.slice(start), ...plots.slice(0, start)]
+  let best = ordered[0]
+  let bestD = Infinity
+  for (const plot of ordered) {
+    const ripe = nearestRipeOnPlot(state, helper.x, helper.z, plot)
+    const spot = ripe ?? plotWaitPoint(state, plot)
+    if (!spot) continue
+    const dist = Math.hypot(spot.x - helper.x, spot.z - helper.z)
+    if (dist < bestD) {
+      bestD = dist
+      best = plot
+    }
+  }
+  return best
+}
+
+function nextFeedPen(state: FarmState, helper: HelperState, index: number): PlotId | null {
+  const pens = animalPlots(state).filter((plot) => penNeedsFeed(state, plot, helper.carry))
+  if (pens.length === 0) return null
+  const start = index % pens.length
+  return [...pens.slice(start), ...pens.slice(0, start)][0] ?? pens[0]
+}
+
+function nextCollectPen(state: FarmState, helper: HelperState, index: number): PlotId | null {
+  const pens = animalPlots(state).filter((plot) => penHasReady(state, plot))
+  if (pens.length === 0) return null
+  let best = pens[index % pens.length]
+  let bestD = Infinity
+  for (const plot of pens) {
+    const ready = nearestReadyOnPlot(state, helper.x, helper.z, plot)
+    if (!ready) continue
+    const dist = Math.hypot(ready.x - helper.x, ready.z - helper.z)
+    if (dist < bestD) {
+      bestD = dist
+      best = plot
+    }
+  }
+  return best
 }
 
 const HELPER_RADIUS = TUNE.playerRadius * 0.9
@@ -442,6 +698,7 @@ const HELPER_RADIUS = TUNE.playerRadius * 0.9
  */
 function moveHelper(state: FarmState, helper: HelperState, tx: number, tz: number, speed: number, dt: number): void {
   const obstacles = blocks(state)
+  const bounds = farmBounds(state)
   const dx = tx - helper.x
   const dz = tz - helper.z
   const dist = Math.hypot(dx, dz)
@@ -455,27 +712,34 @@ function moveHelper(state: FarmState, helper: HelperState, tx: number, tz: numbe
     helper.aimZ = tz
     helper.bestDist = dist
     helper.stall = 0
+    helper.stuck = 0
     helper.bypass = 0
   }
+  const beforeX = helper.x
+  const beforeZ = helper.z
   const step = Math.min(dist, speed * dt)
-  const direct = slide(helper.x, helper.z, (dx / dist) * step, (dz / dist) * step, HELPER_RADIUS, obstacles, BOUNDS)
+  const direct = slide(helper.x, helper.z, (dx / dist) * step, (dz / dist) * step, HELPER_RADIUS, obstacles, bounds)
   const gained = dist - Math.hypot(tx - direct.x, tz - direct.z)
+  const directMoved = Math.hypot(direct.x - helper.x, direct.z - helper.z)
   const blocker = obstacleOnPath(helper.x, helper.z, tx, tz, HELPER_RADIUS, obstacles)
-  if (!blocker && gained >= step * 0.45) {
-    helper.moving = Math.hypot(direct.x - helper.x, direct.z - helper.z) > 0.002
+  const blockerNear = Boolean(blocker && Math.hypot(helper.x - blocker.x, helper.z - blocker.z) < blocker.r + HELPER_RADIUS + 1.15)
+  if ((!blocker || !blockerNear) && directMoved > step * 0.45 && gained >= step * 0.45) {
+    helper.moving = directMoved > 0.002
     helper.x = direct.x
     helper.z = direct.z
     helper.bypass = 0
     noteHelperProgress(helper, Math.hypot(tx - helper.x, tz - helper.z), dt)
+    noteHelperStuck(state, helper, beforeX, beforeZ, tx, tz, speed, dt)
     turnHelper(helper, dx, dz, dt)
     return
   }
-  const orbit = blocker ?? nearestObstacle(helper.x, helper.z, HELPER_RADIUS, obstacles)
+  const orbit = localOrbit(helper, blocker, obstacles)
   if (!orbit) {
-    helper.moving = Math.hypot(direct.x - helper.x, direct.z - helper.z) > 0.002
+    helper.moving = directMoved > 0.002
     helper.x = direct.x
     helper.z = direct.z
     noteHelperProgress(helper, Math.hypot(tx - helper.x, tz - helper.z), dt)
+    noteHelperStuck(state, helper, beforeX, beforeZ, tx, tz, speed, dt)
     turnHelper(helper, dx, dz, dt)
     return
   }
@@ -488,7 +752,7 @@ function moveHelper(state: FarmState, helper: HelperState, tx: number, tz: numbe
     helper.bestDist = dist
   }
   const next = orbitStep(helper.x, helper.z, orbit, helper.bypass, step, HELPER_RADIUS)
-  const moved = slide(helper.x, helper.z, next.x - helper.x, next.z - helper.z, HELPER_RADIUS, obstacles, BOUNDS)
+  const moved = slide(helper.x, helper.z, next.x - helper.x, next.z - helper.z, HELPER_RADIUS, obstacles, bounds)
   helper.moving = Math.hypot(moved.x - helper.x, moved.z - helper.z) > 0.002
   helper.x = moved.x
   helper.z = moved.z
@@ -498,7 +762,73 @@ function moveHelper(state: FarmState, helper: HelperState, tx: number, tz: numbe
     helper.stall = 0
     helper.bestDist = after
   }
+  noteHelperStuck(state, helper, beforeX, beforeZ, tx, tz, speed, dt)
   turnHelper(helper, tx - helper.x, tz - helper.z, dt)
+}
+
+function localOrbit(helper: HelperState, blocker: Obstacle | null, obstacles: readonly Obstacle[]): Obstacle | null {
+  const nearby = nearestObstacle(helper.x, helper.z, HELPER_RADIUS, obstacles)
+  if (nearby && Math.hypot(helper.x - nearby.x, helper.z - nearby.z) < nearby.r + HELPER_RADIUS + 0.85) return nearby
+  return blocker ?? nearby
+}
+
+function noteHelperStuck(
+  state: FarmState,
+  helper: HelperState,
+  beforeX: number,
+  beforeZ: number,
+  tx: number,
+  tz: number,
+  speed: number,
+  dt: number,
+): void {
+  const traveled = Math.hypot(helper.x - beforeX, helper.z - beforeZ)
+  if (traveled >= 0.004) {
+    helper.stuck = 0
+    return
+  }
+  helper.stuck += dt
+  if (helper.stuck < 1.15) return
+  unstickHelper(state, helper, tx, tz, speed, dt)
+  helper.stuck = 0
+  helper.stall = 0
+}
+
+function unstickHelper(state: FarmState, helper: HelperState, tx: number, tz: number, speed: number, dt: number): void {
+  const obstacles = blocks(state)
+  const bounds = farmBounds(state)
+  const step = Math.max(0.08, speed * dt * 1.8)
+  helper.bypass = helper.bypass === 0 ? 1 : ((-helper.bypass) as 1 | -1)
+  const orbit = nearestObstacle(helper.x, helper.z, HELPER_RADIUS, obstacles)
+  const tries: { x: number; z: number }[] = []
+  if (orbit) {
+    tries.push(orbitStep(helper.x, helper.z, orbit, helper.bypass, step, HELPER_RADIUS))
+    tries.push(orbitStep(helper.x, helper.z, orbit, -helper.bypass, step, HELPER_RADIUS))
+    const ox = helper.x - orbit.x
+    const oz = helper.z - orbit.z
+    const olen = Math.hypot(ox, oz) || 1
+    tries.push({ x: helper.x + (ox / olen) * step, z: helper.z + (oz / olen) * step })
+  }
+  const dx = tx - helper.x
+  const dz = tz - helper.z
+  const dist = Math.hypot(dx, dz) || 1
+  tries.push({ x: helper.x + (dx / dist) * step, z: helper.z + (dz / dist) * step })
+  tries.push({ x: helper.x + (-dz / dist) * step, z: helper.z + (dx / dist) * step })
+  tries.push({ x: helper.x + (dz / dist) * step, z: helper.z + (-dx / dist) * step })
+  for (const dest of tries) {
+    const moved = slide(helper.x, helper.z, dest.x - helper.x, dest.z - helper.z, HELPER_RADIUS, obstacles, bounds)
+    if (Math.hypot(moved.x - helper.x, moved.z - helper.z) > 0.01) {
+      helper.x = moved.x
+      helper.z = moved.z
+      helper.moving = true
+      helper.bestDist = Math.hypot(tx - helper.x, tz - helper.z)
+      if (orbit) {
+        helper.bypassX = orbit.x
+        helper.bypassZ = orbit.z
+      }
+      return
+    }
+  }
 }
 
 function noteHelperProgress(helper: HelperState, dist: number, dt: number): boolean {
@@ -666,7 +996,7 @@ function customers(state: FarmState, events: SimEvent[], dt: number): void {
           state.stats.sold += 1
           const value = SELL[item]
           events.push({ type: 'buy', x: customer.x, z: customer.z, item, value })
-          spill(state, events, COIN_SPILL.x + (nextRand(state) - 0.5) * 0.3, COIN_SPILL.z, value)
+          payoutSale(state, events, value)
         }
         customer.phase = 'leave'
         customer.moving = true
@@ -679,7 +1009,7 @@ function customers(state: FarmState, events: SimEvent[], dt: number): void {
       customer.yaw = lerpAngle(customer.yaw, 0, 1 - Math.exp(-10 * dt))
       if (slotIndex === 0) {
         customer.phase = 'buy'
-        customer.wait = TUNE.customerWait
+        customer.wait = checkoutWait(state.upgrades)
         customer.moving = false
       } else {
         customer.phase = 'queue'
@@ -693,6 +1023,16 @@ function customers(state: FarmState, events: SimEvent[], dt: number): void {
   }
 
   separateCustomers(state)
+}
+
+function payoutSale(state: FarmState, events: SimEvent[], value: number): void {
+  if (autoBankOn(state.upgrades)) {
+    state.coins += value
+    state.stats.earned += value
+    events.push({ type: 'bank', x: STAND_POINT.x, z: STAND_POINT.z, value })
+    return
+  }
+  spill(state, events, COIN_SPILL.x + (nextRand(state) - 0.5) * 0.3, COIN_SPILL.z, value)
 }
 
 function stepCustomer(state: FarmState, customer: CustomerState, tx: number, tz: number, dt: number): void {
@@ -735,7 +1075,8 @@ function separateCustomers(state: FarmState): void {
   const minStand = STAND_BODY.r + radius + 0.02
   const minPlayer = TUNE.playerRadius + radius + 0.02
   const minPair = radius * 2 + 0.02
-  for (let pass = 0; pass < 6; pass++) {
+  const passes = state.customers.length > 6 ? 12 : 6
+  for (let pass = 0; pass < passes; pass++) {
     for (const customer of state.customers) {
       shoveCircle(customer, STAND_BODY.x, STAND_BODY.z, minStand, true)
       clearPlayer(customer, state.player.x, state.player.z, minPlayer)
@@ -856,6 +1197,19 @@ function coins(state: FarmState, events: SimEvent[], dt: number): void {
   }
 }
 
+function sweepStandCoins(state: FarmState, events: SimEvent[]): void {
+  for (let i = state.coinsWorld.length - 1; i >= 0; i--) {
+    const coin = state.coinsWorld[i]
+    const nearStand = Math.hypot(coin.x - STAND_POINT.x, coin.z - STAND_POINT.z) <= TUNE.autoBankRadius
+    const nearSpill = Math.hypot(coin.x - COIN_SPILL.x, coin.z - COIN_SPILL.z) <= TUNE.autoBankRadius
+    if (!nearStand && !nearSpill) continue
+    state.coins += coin.value
+    state.stats.earned += coin.value
+    events.push({ type: 'bank', x: coin.x, z: coin.z, value: coin.value })
+    state.coinsWorld.splice(i, 1)
+  }
+}
+
 function collectCoin(state: FarmState, events: SimEvent[], index: number, coin: CoinState): void {
   state.coins += coin.value
   state.stats.earned += coin.value
@@ -866,7 +1220,7 @@ function collectCoin(state: FarmState, events: SimEvent[], index: number, coin: 
 function payPads(state: FarmState, events: SimEvent[], dt: number): void {
   let best: Exclude<PlotId, 'home'> | null = null
   let bestD: number = TUNE.padRadius
-  for (const id of PLOT_IDS) {
+  for (const id of BASE_PLOT_IDS) {
     if (id === 'home') continue
     if (state.plots[id].unlocked) continue
     const pad = PADS[id]
@@ -926,7 +1280,7 @@ function stepAgent(
   const ix = (dx / dist) * step
   const iz = (dz / dist) * step
   if (blocked) {
-    const moved = slide(agent.x, agent.z, ix, iz, TUNE.playerRadius * 0.9, blocks(state), BOUNDS)
+    const moved = slide(agent.x, agent.z, ix, iz, TUNE.playerRadius * 0.9, blocks(state), farmBounds(state))
     agent.moving = Math.hypot(moved.x - agent.x, moved.z - agent.z) > 0.002
     agent.x = moved.x
     agent.z = moved.z
@@ -953,12 +1307,14 @@ function tryHarvest(
   cap: number,
   interval: number,
   events: SimEvent[],
+  plot: PlotId | null = null,
 ): boolean {
   if (agent.carry.length >= cap || agent.cooldown > 0) return false
   let best: CropState | null = null
   let bestD = radius
   for (const crop of state.crops) {
     if (!state.plots[crop.plot].unlocked || crop.growth < 1) continue
+    if (plot && crop.plot !== plot) continue
     const dist = Math.hypot(crop.x - agent.x, crop.z - agent.z)
     if (dist <= bestD) {
       best = crop
@@ -999,9 +1355,10 @@ function tryFeed(
   radius: number,
   interval: number,
   events: SimEvent[],
+  plot: PlotId | null = null,
 ): boolean {
   if (agent.cooldown > 0 || agent.carry.length === 0) return false
-  const feeder = nearestFeeder(state, agent.x, agent.z, radius)
+  const feeder = nearestFeeder(state, agent.x, agent.z, radius, plot)
   if (!feeder) return false
   const animal = needyOnPlot(state, feeder.plot, agent.carry)
   if (!animal) return false
@@ -1020,12 +1377,14 @@ function tryPickup(
   radius: number,
   interval: number,
   events: SimEvent[],
+  plot: PlotId | null = null,
 ): boolean {
   if (agent.cooldown > 0 || agent.carry.length >= carryCapFor(state, agent)) return false
   let best: AnimalState | null = null
   let bestD = radius
   for (const animal of state.animals) {
     if (!animal.ready || !state.plots[animal.plot].unlocked) continue
+    if (plot && animal.plot !== plot) continue
     const dist = Math.hypot(animal.x - agent.x, animal.z - agent.z)
     if (dist <= bestD) {
       best = animal
@@ -1052,16 +1411,18 @@ function nearestFeeder(
   x: number,
   z: number,
   radius: number,
-): { plot: 'coop' | 'pasture'; x: number; z: number } | null {
-  let best: { plot: 'coop' | 'pasture'; x: number; z: number } | null = null
+  plot: PlotId | null = null,
+): { plot: 'coop' | 'pasture' | 'coop2' | 'pasture2'; x: number; z: number } | null {
+  let best: { plot: 'coop' | 'pasture' | 'coop2' | 'pasture2'; x: number; z: number } | null = null
   let bestD = radius
-  const plots = ['coop', 'pasture'] as const
-  for (const plot of plots) {
-    if (!state.plots[plot].unlocked) continue
-    const spot = FEEDERS[plot]
+  const plots = ['coop', 'pasture', 'coop2', 'pasture2'] as const
+  for (const id of plots) {
+    if (plot && id !== plot) continue
+    if (!state.plots[id].unlocked) continue
+    const spot = FEEDERS[id]
     const dist = Math.hypot(spot.x - x, spot.z - z)
     if (dist <= bestD) {
-      best = { plot, x: spot.x, z: spot.z }
+      best = { plot: id, x: spot.x, z: spot.z }
       bestD = dist
     }
   }
@@ -1083,29 +1444,11 @@ function needyOnPlot(state: FarmState, plot: PlotId, carry: readonly ItemId[]): 
   return best
 }
 
-function nearestNeedy(state: FarmState, x: number, z: number, carry: readonly ItemId[]): AnimalState | null {
+function nearestReadyOnPlot(state: FarmState, x: number, z: number, plot: PlotId): AnimalState | null {
   let best: AnimalState | null = null
   let bestD = Infinity
   for (const animal of state.animals) {
-    if (!state.plots[animal.plot].unlocked || animal.ready) continue
-    if (animal.feed >= FEED_NEED[animal.kind]) continue
-    if (!carry.some((item) => acceptsFeed(animal.kind, item))) continue
-    const spot = feederFor(animal.plot)
-    if (!spot) continue
-    const dist = Math.hypot(spot.x - x, spot.z - z)
-    if (dist < bestD) {
-      best = animal
-      bestD = dist
-    }
-  }
-  return best
-}
-
-function nearestReady(state: FarmState, x: number, z: number): AnimalState | null {
-  let best: AnimalState | null = null
-  let bestD = Infinity
-  for (const animal of state.animals) {
-    if (!animal.ready || !state.plots[animal.plot].unlocked) continue
+    if (animal.plot !== plot || !animal.ready || !state.plots[animal.plot].unlocked) continue
     const dist = Math.hypot(animal.x - x, animal.z - z)
     if (dist < bestD) {
       best = animal
@@ -1115,11 +1458,11 @@ function nearestReady(state: FarmState, x: number, z: number): AnimalState | nul
   return best
 }
 
-function nearestRipe(state: FarmState, x: number, z: number): CropState | null {
+function nearestRipeOnPlot(state: FarmState, x: number, z: number, plot: PlotId): CropState | null {
   let best: CropState | null = null
   let bestD = Infinity
   for (const crop of state.crops) {
-    if (!state.plots[crop.plot].unlocked || crop.growth < 1) continue
+    if (crop.plot !== plot || !state.plots[crop.plot].unlocked || crop.growth < 1) continue
     const dist = Math.hypot(crop.x - x, crop.z - z)
     if (dist < bestD) {
       best = crop
@@ -1127,11 +1470,6 @@ function nearestRipe(state: FarmState, x: number, z: number): CropState | null {
     }
   }
   return best
-}
-
-function feederFor(plot: PlotId): { x: number; z: number } | null {
-  if (plot === 'coop' || plot === 'pasture') return FEEDERS[plot]
-  return null
 }
 
 function carryHasFeed(carry: readonly ItemId[], kind: AnimalKind): boolean {
@@ -1193,7 +1531,7 @@ export function nextRand(state: FarmState): number {
 }
 
 function blocks(state: FarmState): Obstacle[] {
-  return obstaclesFor({ coop: state.plots.coop.unlocked })
+  return obstaclesFor({ coop: state.plots.coop.unlocked, coop2: state.plots.coop2.unlocked })
 }
 
 /** Axis slide. A step straight into a circle stops, so the farmer does not wobble. */
@@ -1253,9 +1591,9 @@ export function wealth(state: FarmState): number {
 
 /** The pad the farmer is standing on, if it still needs coins. */
 export function activePad(state: FarmState): { id: Exclude<PlotId, 'home'>; paid: number; cost: number; near: boolean } | null {
-  let best: Exclude<PlotId, 'home'> | null = null
+  let best: 'corn' | 'coop' | 'flowers' | 'berries' | 'pasture' | null = null
   let bestD = 1.35
-  for (const id of PLOT_IDS) {
+  for (const id of BASE_PLOT_IDS) {
     if (id === 'home' || state.plots[id].unlocked) continue
     const pad = PADS[id]
     const dist = Math.hypot(state.player.x - pad.x, state.player.z - pad.z)

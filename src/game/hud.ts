@@ -1,15 +1,19 @@
 import {
+  DOUBLE_FARM_COST,
   ITEM_NAME,
   PLOTS,
   UPGRADE_BLURB,
   UPGRADE_NAME,
+  basePlotsOpen,
   buyBlock,
   carryCap,
+  maxLevel,
   standCount,
   upgradeValueText,
+  upgradesMaxed,
 } from './economy'
-import { activePad, coinValueSum, type FarmState } from './sim'
-import { UPGRADE_IDS, type ItemId, type UpgradeId } from './types'
+import { activePad, coinValueSum, doubleFarmBlock, type FarmState } from './sim'
+import { BASE_PLOT_IDS, UPGRADE_IDS, type ItemId, type UpgradeId } from './types'
 
 interface UpgradeRow {
   id: UpgradeId
@@ -37,6 +41,11 @@ export class Hud {
   private readonly settingsScrim: HTMLElement
   private readonly upgradePurse: HTMLElement
   private readonly rows: UpgradeRow[]
+  private readonly expandCard: HTMLButtonElement
+  private readonly expandTitle: HTMLElement
+  private readonly expandDetail: HTMLElement
+  private readonly expandBlurb: HTMLElement
+  private readonly expandAction: HTMLElement
   private readonly resetButton: HTMLButtonElement
   private readonly settingsMute: HTMLButtonElement
   private coinText = ''
@@ -53,6 +62,7 @@ export class Hud {
     private readonly actions: {
       toggleMute: () => void
       buy: (id: UpgradeId) => void
+      doubleFarm: () => void
       reset: () => void
     },
   ) {
@@ -137,6 +147,20 @@ export class Hud {
       list.append(button)
       return { id, button, title, detail, blurb, action }
     })
+
+    this.expandCard = document.createElement('button')
+    this.expandCard.type = 'button'
+    this.expandCard.className = 'shop-item expand-item'
+    this.expandTitle = document.createElement('span')
+    this.expandTitle.className = 'shop-item-top'
+    this.expandDetail = document.createElement('span')
+    this.expandBlurb = document.createElement('span')
+    this.expandBlurb.className = 'shop-blurb'
+    this.expandAction = document.createElement('span')
+    this.expandAction.className = 'shop-action'
+    this.expandCard.append(this.expandTitle, this.expandDetail, this.expandBlurb, this.expandAction)
+    this.expandCard.addEventListener('click', () => this.actions.doubleFarm())
+    list.append(this.expandCard)
 
     this.mute.addEventListener('click', () => this.actions.toggleMute())
     this.settingsMute.addEventListener('click', () => this.actions.toggleMute())
@@ -231,7 +255,7 @@ export class Hud {
   }
 
   private paintUpgrades(state: FarmState): void {
-    const sig = `${state.coins}|${UPGRADE_IDS.map((id) => state.upgrades[id]).join('.')}`
+    const sig = `${state.coins}|${state.farmDoubled ? 1 : 0}|${UPGRADE_IDS.map((id) => state.upgrades[id]).join('.')}|${BASE_PLOT_IDS.map((id) => (state.plots[id].unlocked ? 1 : 0)).join('')}`
     if (sig === this.upgradeSig) return
     this.upgradeSig = sig
     this.upgradePurse.textContent = `${state.coins} coins`
@@ -245,6 +269,27 @@ export class Hud {
         gate.cost === null ? 'Maxed' : gate.ok ? `Buy · ${gate.cost}` : gate.reason === 'Need more coins' ? `${gate.cost} coins` : `${gate.reason} · ${gate.cost}`
       row.button.disabled = !gate.ok
     }
+    this.paintExpand(state)
+  }
+
+  private paintExpand(state: FarmState): void {
+    const plotsOpen = BASE_PLOT_IDS.filter((id) => state.plots[id].unlocked).length
+    const upgradeMax = UPGRADE_IDS.filter((id) => state.upgrades[id] >= maxLevel(id)).length
+    const gate = doubleFarmBlock(state)
+    this.expandTitle.textContent = 'Double the Farm'
+    this.expandDetail.textContent = state.farmDoubled
+      ? 'The north yard is open'
+      : `Plots ${plotsOpen}/${BASE_PLOT_IDS.length} · Upgrades ${upgradeMax}/${UPGRADE_IDS.length} · Coins ${Math.min(state.coins, DOUBLE_FARM_COST)}/${DOUBLE_FARM_COST}`
+    this.expandBlurb.textContent = state.farmDoubled
+      ? 'A matching hay field, corn patch, flowers, berries, coop, and pasture sit north of the first yard.'
+      : 'Unlocks after every plot and upgrade is maxed and the bank holds 10,000 coins. Costs 10,000 coins and opens a second matching yard.'
+    this.expandAction.textContent = state.farmDoubled
+      ? 'Doubled'
+      : gate.ok
+        ? `Buy · ${DOUBLE_FARM_COST}`
+        : `${gate.reason} · ${DOUBLE_FARM_COST}`
+    this.expandCard.disabled = !gate.ok
+    this.expandCard.classList.toggle('locked', !gate.ok && !state.farmDoubled)
   }
 
   private openSettings(): void {
@@ -306,11 +351,16 @@ function hintFor(state: FarmState): string {
     if (!top) return 'Walk the crop to the farm stand.'
     return `Carry the ${ITEM_NAME[top].toLowerCase()} to the farm stand.`
   }
-  if (state.stats.earned === 0 && coinValueSum(state) > 0) return 'Walk through the coins. They jump into your pocket.'
+  if (!state.upgrades.autoBank && state.stats.earned === 0 && coinValueSum(state) > 0) {
+    return 'Walk through the coins. They jump into your pocket.'
+  }
   if (activePad(state)) return ''
   if (state.player.carry.length > 0) return ''
   if (!state.plots.corn.unlocked) return 'Stand on the glowing pad until the corn patch opens.'
   if (state.upgrades.farmhands === 0 && state.plots.corn.unlocked) return 'Upgrades hires a farmhand to pluck, feed, and stock.'
+  if (!state.farmDoubled && basePlotsOpen(state.plots) && upgradesMaxed(state.upgrades) && state.coins >= DOUBLE_FARM_COST) {
+    return 'Upgrades can Double the Farm and open a matching north yard.'
+  }
   return ''
 }
 

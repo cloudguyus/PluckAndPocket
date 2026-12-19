@@ -1,4 +1,5 @@
 import {
+  BASE_PLOT_IDS,
   ITEM_IDS,
   UPGRADE_IDS,
   type AnimalKind,
@@ -65,19 +66,33 @@ export const PLOTS: Record<PlotId, PlotInfo> = {
   flowers: { name: 'Flower garden', cost: 140, blurb: 'Four flower beds.' },
   berries: { name: 'Berry row', cost: 240, blurb: 'Four berry bushes.' },
   pasture: { name: 'Cow pasture', cost: 420, blurb: 'Two cows. Each needs two hay to give milk.' },
+  home2: { name: 'North hay field', cost: 0, blurb: 'A second hay field on the doubled farm.' },
+  corn2: { name: 'North corn patch', cost: 0, blurb: 'A second corn patch on the doubled farm.' },
+  coop2: { name: 'North chicken coop', cost: 0, blurb: 'A second coop on the doubled farm.' },
+  flowers2: { name: 'North flower garden', cost: 0, blurb: 'A second flower garden on the doubled farm.' },
+  berries2: { name: 'North berry row', cost: 0, blurb: 'A second berry row on the doubled farm.' },
+  pasture2: { name: 'North cow pasture', cost: 0, blurb: 'A second pasture on the doubled farm.' },
 }
 
 /** The order expansion pads should be bought. Any pad can be paid early. */
-export const PLOT_ORDER: readonly Exclude<PlotId, 'home'>[] = ['corn', 'coop', 'flowers', 'berries', 'pasture']
+export const PLOT_ORDER: readonly Exclude<PlotId, 'home' | 'home2' | 'corn2' | 'coop2' | 'flowers2' | 'berries2' | 'pasture2'>[] = [
+  'corn',
+  'coop',
+  'flowers',
+  'berries',
+  'pasture',
+]
 
 export const POCKET_CAPS = [5, 8, 12, 16, 22, 30] as const
 export const BOOT_SPEEDS = [3.5, 4.2, 5.0, 5.9, 6.9] as const
 export const HAND_INTERVALS = [0.22, 0.16, 0.12, 0.09, 0.06] as const
 export const REACH_RADII = [0.95, 1.3, 1.7, 2.15] as const
 export const HUSTLE_MULT = [1, 1.35, 1.7, 2.1] as const
-export const CASHIER_SPAWN = [2.05, 1.45, 1.0, 0.72] as const
-export const STAND_CAPS = [12, 18, 26, 36] as const
-export const CUSTOMER_CAPS = [2, 3, 3, 4] as const
+export const CASHIER_WAIT = [0.3, 0.22, 0.16, 0.12] as const
+export const STAND_CAPS = [200, 400, 600, 800, 1000] as const
+export const ADVERTISE_SPAWN = [2.05, 1.82, 1.6, 1.4, 1.22, 1.06, 0.92, 0.8, 0.7, 0.62, 0.54] as const
+export const CUSTOMER_CAPS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const
+export const DOUBLE_FARM_COST = 10_000
 
 const COSTS: Record<UpgradeId, readonly number[]> = {
   pockets: [20, 50, 110, 200, 360],
@@ -87,6 +102,9 @@ const COSTS: Record<UpgradeId, readonly number[]> = {
   farmhands: [70, 180, 400],
   hustle: [50, 120, 250],
   cashier: [90, 160, 300],
+  standStorage: [120, 260, 480, 820],
+  autoBank: [280],
+  advertise: [45, 80, 130, 190, 270, 370, 500, 680, 900, 1200],
 }
 
 export const UPGRADE_NAME: Record<UpgradeId, string> = {
@@ -97,6 +115,9 @@ export const UPGRADE_NAME: Record<UpgradeId, string> = {
   farmhands: 'Farmhands',
   hustle: 'Hustle',
   cashier: 'Cashier',
+  standStorage: 'Stand Storage',
+  autoBank: 'Auto-Bank',
+  advertise: 'Advertise',
 }
 
 export const UPGRADE_BLURB: Record<UpgradeId, string> = {
@@ -106,7 +127,10 @@ export const UPGRADE_BLURB: Record<UpgradeId, string> = {
   reach: 'Harvest from farther away.',
   farmhands: 'Hire a helper who harvests, feeds, and stocks the stand.',
   hustle: 'Helpers move and work faster.',
-  cashier: 'Customers show up faster and the stand holds more.',
+  cashier: 'A clerk behind the counter checks customers out faster.',
+  standStorage: 'The farm stand holds more goods before it fills up.',
+  autoBank: 'Stand sales bank themselves. The cashier scoops leftover coins.',
+  advertise: 'More shoppers walk up the road, and more can wait in line.',
 }
 
 export interface UpgradeLevels {
@@ -117,10 +141,24 @@ export interface UpgradeLevels {
   farmhands: number
   hustle: number
   cashier: number
+  standStorage: number
+  autoBank: number
+  advertise: number
 }
 
 export function freshUpgrades(): UpgradeLevels {
-  return { pockets: 0, boots: 0, hands: 0, reach: 0, farmhands: 0, hustle: 0, cashier: 0 }
+  return {
+    pockets: 0,
+    boots: 0,
+    hands: 0,
+    reach: 0,
+    farmhands: 0,
+    hustle: 0,
+    cashier: 0,
+    standStorage: 0,
+    autoBank: 0,
+    advertise: 0,
+  }
 }
 
 export function maxLevel(id: UpgradeId): number {
@@ -159,19 +197,28 @@ export function helperActionInterval(upgrades: UpgradeLevels): number {
   return 0.36 / hustleMult(upgrades)
 }
 
-export const HELPER_CARRY = 4
+/** A farmhand can sweep the largest plot (six corn) in one pass. */
+export const HELPER_CARRY = 8
 export const PLAYER_STOCK_INTERVAL = 0.075
 
 export function spawnInterval(upgrades: UpgradeLevels): number {
-  return CASHIER_SPAWN[clampLevel(upgrades.cashier, CASHIER_SPAWN.length - 1)]
+  return ADVERTISE_SPAWN[clampLevel(upgrades.advertise, ADVERTISE_SPAWN.length - 1)]
 }
 
 export function standCap(upgrades: UpgradeLevels): number {
-  return STAND_CAPS[clampLevel(upgrades.cashier, STAND_CAPS.length - 1)]
+  return STAND_CAPS[clampLevel(upgrades.standStorage, STAND_CAPS.length - 1)]
 }
 
 export function customerCap(upgrades: UpgradeLevels): number {
-  return CUSTOMER_CAPS[clampLevel(upgrades.cashier, CUSTOMER_CAPS.length - 1)]
+  return CUSTOMER_CAPS[clampLevel(upgrades.advertise, CUSTOMER_CAPS.length - 1)]
+}
+
+export function checkoutWait(upgrades: UpgradeLevels): number {
+  return CASHIER_WAIT[clampLevel(upgrades.cashier, CASHIER_WAIT.length - 1)]
+}
+
+export function autoBankOn(upgrades: UpgradeLevels): boolean {
+  return upgrades.autoBank > 0
 }
 
 export function nextCost(upgrades: UpgradeLevels, id: UpgradeId): number | null {
@@ -227,8 +274,10 @@ export function standCount(stand: Record<ItemId, number>): number {
 }
 
 /** World-label text for what is on the stand. Empty string when nothing is stocked. */
-export function standBadgeText(stand: Record<ItemId, number>): string {
-  const parts: string[] = []
+export function standBadgeText(stand: Record<ItemId, number>, cap = standCap(freshUpgrades())): string {
+  const total = standCount(stand)
+  if (total <= 0) return ''
+  const parts: string[] = [`${total}/${cap}`]
   for (const id of ITEM_IDS) {
     const count = stand[id] ?? 0
     if (count > 0) parts.push(`${ITEM_NAME[id]} ${count}`)
@@ -259,11 +308,29 @@ export function upgradeValueText(id: UpgradeId, level: number): string {
       return level >= maxLevel(id) ? 'Helpers at full hustle' : 'Quicker helpers'
     case 'cashier':
       return level >= maxLevel(id)
-        ? `Stand holds ${STAND_CAPS[level]}`
+        ? 'Fastest checkout'
         : level === 0
           ? 'Hire a cashier'
-          : `Stand ${STAND_CAPS[level]} → ${STAND_CAPS[next]}`
+          : 'Faster checkout'
+    case 'standStorage':
+      return level >= maxLevel(id)
+        ? `Stand holds ${STAND_CAPS[level]}`
+        : `Stand ${STAND_CAPS[level]} → ${STAND_CAPS[next]}`
+    case 'autoBank':
+      return level >= maxLevel(id) ? 'Sales bank themselves' : 'Bank stand sales automatically'
+    case 'advertise':
+      return level >= maxLevel(id)
+        ? `Advertise ${level} · ${CUSTOMER_CAPS[level]} shoppers`
+        : `Level ${level} → ${next} · ${CUSTOMER_CAPS[level]} → ${CUSTOMER_CAPS[next]} shoppers`
   }
+}
+
+export function upgradesMaxed(upgrades: UpgradeLevels): boolean {
+  return UPGRADE_IDS.every((id) => upgrades[id] >= maxLevel(id))
+}
+
+export function basePlotsOpen(plots: Record<PlotId, { unlocked: boolean }>): boolean {
+  return BASE_PLOT_IDS.every((id) => plots[id]?.unlocked)
 }
 
 export function clampLevel(level: number, max: number): number {

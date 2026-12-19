@@ -27,6 +27,7 @@ export class Game {
     this.hud = new Hud(ui, {
       toggleMute: () => this.toggleMute(),
       buy: (id) => this.buy(id),
+      doubleFarm: () => this.doubleFarm(),
       reset: () => this.reset(),
     })
     this.input = new MoveInput(this.hud.stick, this.hud.knob, () => this.engage())
@@ -91,13 +92,13 @@ export class Game {
       if (event.type === 'harvest' || event.type === 'pickup') this.sfx.harvest()
       else if (event.type === 'stock') this.sfx.stock()
       else if (event.type === 'feed') this.sfx.feed()
-      else if (event.type === 'coin') this.sfx.coin()
+      else if (event.type === 'coin' || event.type === 'bank') this.sfx.coin()
       else if (event.type === 'buy') this.sfx.buy()
       else if (event.type === 'ready') this.sfx.ready()
       else if (event.type === 'unlock') {
         this.sfx.unlockPlot()
         this.persist()
-      } else if (event.type === 'upgrade') this.sfx.upgrade()
+      } else if (event.type === 'upgrade' || event.type === 'expand') this.sfx.upgrade()
     }
   }
 
@@ -116,6 +117,14 @@ export class Game {
 
   private buy(id: Parameters<FarmSim['buy']>[0]): void {
     if (!this.sim.buy(id)) return
+    this.sfx.unlock()
+    this.play(this.sim.drainEvents())
+    this.persist()
+    this.hud.sync(this.sim.state)
+  }
+
+  private doubleFarm(): void {
+    if (!this.sim.doubleFarm()) return
     this.sfx.unlock()
     this.play(this.sim.drainEvents())
     this.persist()

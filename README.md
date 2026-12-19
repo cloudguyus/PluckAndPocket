@@ -15,7 +15,8 @@ Rendering is [Three.js](https://threejs.org/) (MIT). The farmer, crops, animals,
 - Glowing pads sit in the yard. Stand on one and it drinks coins until that plot opens. Progress is kept if you step off.
 - Chickens eat one hay or one corn, then lay an egg you can pick up. Cows eat two hay, then give milk.
 - Upgrades, from the button, spend coins on pockets, boots, quicker hands, a longer reach, farmhands, helper hustle, and a cashier.
-- Farmhands harvest ripe crops, carry feed to the coops and the pasture, and stock the stand. The cashier brings customers faster and makes the stand hold more.
+- Farmhands commit to one crop plot or pen at a time, sweep it, then unload every carried item at the stand before the next run. They feed pens between harvest runs.
+- Stand Storage raises how much the stand can hold. Advertise brings more customers. The cashier checks shoppers out faster. Auto-Bank sends stand sales straight to your purse.
 - Settings has mute and Reset Farm. Reset asks for a second tap.
 
 The first drag or key press unlocks sound. Mute keeps that choice in the save.
@@ -52,9 +53,14 @@ Pads take 20 coins a second while you stand on them, and they never charge past 
 | Long reach | 4 | Harvest radius 0.95, then 1.3, 1.7, 2.15 | 30, 80, 170 |
 | Farmhands | 4 | 0, then 1, 2, or 3 helpers | 70, 180, 400 |
 | Hustle | 4 | Helper speed ×1, ×1.35, ×1.7, ×2.1 | 50, 120, 250 |
-| Cashier | 4 | Customers every 2.05s, then 1.45, 1.0, 0.72. Stand holds 12, then 18, 26, 36 | 90, 160, 300 |
+| Cashier | 4 | Checkout wait 0.30s, then 0.22, 0.16, 0.12. A clerk stands behind the counter | 90, 160, 300 |
+| Stand Storage | 4 | Stand holds 200, then 400, 600, 800, 1,000 | 120, 260, 480, 820 |
+| Auto-Bank | 1 | Stand sales bank themselves and leftover stand coins are swept in | 280 |
+| Advertise | 10 | Customers every 2.05s down to 0.54s. Shopper cap 2 up to 12 | 45 … 1,200 |
 
-Hustle can be bought only after the first farmhand. Each farmhand carries 4 goods and walks at 2.45 times the hustle multiplier. Customers buy the highest-priced good on the stand. Without a cashier, two customers can be in the yard; a cashier allows up to 3, then 4.
+Hustle can be bought only after the first farmhand. Each farmhand carries 8 goods and walks at 2.45 times the hustle multiplier. Customers buy the highest-priced good on the stand and stay on the road in front of the stand.
+
+**Double the Farm** unlocks only after every base plot and pen is open, every upgrade is maxed, and the bank holds 10,000 coins. It costs 10,000 coins, doubles the yard to the north, and opens a matching hay field, corn patch, flower garden, berry row, chicken coop, and cow pasture. Farmhands work the new plots too. Reset Farm restores the original yard.
 
 The visible stack on the farmer's back shows up to 16 items. The pocket counter shows the full count.
 
@@ -79,7 +85,7 @@ npm run preview   # serve dist/
 
 ## Save
 
-The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, whether the farmer has already walked, and mute. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
+The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, whether the farmer has already walked, mute, and whether the farm has been doubled. Older saves that lack the new upgrade fields or `farmDoubled` still load: missing upgrades start at 0 and the farm stays the original size. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
 
 ## Deploy on Vercel
 
@@ -124,4 +130,4 @@ vercel.json             static build settings
 
 - This repo was checked in desktop Chrome, including a tall window, not on a physical iPhone.
 - The visible backpack shows the top 16 carried items. The counter is the full stack.
-- Farmhands walk around the stand, the coop, and the scarecrow. If a path stays blocked they step aside and take another job. They do not pick up coins. You still walk the coins home, which is the pocket part of the game.
+- Farmhands walk around the stand, the coop, and the scarecrow. If a path stays blocked they step aside and take another job. They do not pick up coins. Until Auto-Bank is bought, you still walk stand coins home, which is the pocket part of the game.
