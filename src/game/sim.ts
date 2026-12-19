@@ -129,6 +129,8 @@ export interface HelperState {
   bypass: number
   bypassX: number
   bypassZ: number
+  /** Seconds spent barely moving while a travel target is still ahead. */
+  stuck: number
   job: HelperJob
 }
 
@@ -396,6 +398,7 @@ export function syncHelpers(state: FarmState): void {
       bypass: 0,
       bypassX: home.x,
       bypassZ: home.z,
+      stuck: 0,
       job: idleJob(),
     })
   }
@@ -709,27 +712,34 @@ function moveHelper(state: FarmState, helper: HelperState, tx: number, tz: numbe
     helper.aimZ = tz
     helper.bestDist = dist
     helper.stall = 0
+    helper.stuck = 0
     helper.bypass = 0
   }
+  const beforeX = helper.x
+  const beforeZ = helper.z
   const step = Math.min(dist, speed * dt)
   const direct = slide(helper.x, helper.z, (dx / dist) * step, (dz / dist) * step, HELPER_RADIUS, obstacles, bounds)
   const gained = dist - Math.hypot(tx - direct.x, tz - direct.z)
+  const directMoved = Math.hypot(direct.x - helper.x, direct.z - helper.z)
   const blocker = obstacleOnPath(helper.x, helper.z, tx, tz, HELPER_RADIUS, obstacles)
-  if (!blocker && gained >= step * 0.45) {
-    helper.moving = Math.hypot(direct.x - helper.x, direct.z - helper.z) > 0.002
+  const blockerNear = Boolean(blocker && Math.hypot(helper.x - blocker.x, helper.z - blocker.z) < blocker.r + HELPER_RADIUS + 1.15)
+  if ((!blocker || !blockerNear) && directMoved > step * 0.45 && gained >= step * 0.45) {
+    helper.moving = directMoved > 0.002
     helper.x = direct.x
     helper.z = direct.z
     helper.bypass = 0
     noteHelperProgress(helper, Math.hypot(tx - helper.x, tz - helper.z), dt)
+    noteHelperStuck(state, helper, beforeX, beforeZ, tx, tz, speed, dt)
     turnHelper(helper, dx, dz, dt)
     return
   }
-  const orbit = blocker ?? nearestObstacle(helper.x, helper.z, HELPER_RADIUS, obstacles)
+  const orbit = localOrbit(helper, blocker, obstacles)
   if (!orbit) {
-    helper.moving = Math.hypot(direct.x - helper.x, direct.z - helper.z) > 0.002
+    helper.moving = directMoved > 0.002
     helper.x = direct.x
     helper.z = direct.z
     noteHelperProgress(helper, Math.hypot(tx - helper.x, tz - helper.z), dt)
+    noteHelperStuck(state, helper, beforeX, beforeZ, tx, tz, speed, dt)
     turnHelper(helper, dx, dz, dt)
     return
   }
@@ -752,7 +762,73 @@ function moveHelper(state: FarmState, helper: HelperState, tx: number, tz: numbe
     helper.stall = 0
     helper.bestDist = after
   }
+  noteHelperStuck(state, helper, beforeX, beforeZ, tx, tz, speed, dt)
   turnHelper(helper, tx - helper.x, tz - helper.z, dt)
+}
+
+function localOrbit(helper: HelperState, blocker: Obstacle | null, obstacles: readonly Obstacle[]): Obstacle | null {
+  const nearby = nearestObstacle(helper.x, helper.z, HELPER_RADIUS, obstacles)
+  if (nearby && Math.hypot(helper.x - nearby.x, helper.z - nearby.z) < nearby.r + HELPER_RADIUS + 0.85) return nearby
+  return blocker ?? nearby
+}
+
+function noteHelperStuck(
+  state: FarmState,
+  helper: HelperState,
+  beforeX: number,
+  beforeZ: number,
+  tx: number,
+  tz: number,
+  speed: number,
+  dt: number,
+): void {
+  const traveled = Math.hypot(helper.x - beforeX, helper.z - beforeZ)
+  if (traveled >= 0.004) {
+    helper.stuck = 0
+    return
+  }
+  helper.stuck += dt
+  if (helper.stuck < 1.15) return
+  unstickHelper(state, helper, tx, tz, speed, dt)
+  helper.stuck = 0
+  helper.stall = 0
+}
+
+function unstickHelper(state: FarmState, helper: HelperState, tx: number, tz: number, speed: number, dt: number): void {
+  const obstacles = blocks(state)
+  const bounds = farmBounds(state)
+  const step = Math.max(0.08, speed * dt * 1.8)
+  helper.bypass = helper.bypass === 0 ? 1 : ((-helper.bypass) as 1 | -1)
+  const orbit = nearestObstacle(helper.x, helper.z, HELPER_RADIUS, obstacles)
+  const tries: { x: number; z: number }[] = []
+  if (orbit) {
+    tries.push(orbitStep(helper.x, helper.z, orbit, helper.bypass, step, HELPER_RADIUS))
+    tries.push(orbitStep(helper.x, helper.z, orbit, -helper.bypass, step, HELPER_RADIUS))
+    const ox = helper.x - orbit.x
+    const oz = helper.z - orbit.z
+    const olen = Math.hypot(ox, oz) || 1
+    tries.push({ x: helper.x + (ox / olen) * step, z: helper.z + (oz / olen) * step })
+  }
+  const dx = tx - helper.x
+  const dz = tz - helper.z
+  const dist = Math.hypot(dx, dz) || 1
+  tries.push({ x: helper.x + (dx / dist) * step, z: helper.z + (dz / dist) * step })
+  tries.push({ x: helper.x + (-dz / dist) * step, z: helper.z + (dx / dist) * step })
+  tries.push({ x: helper.x + (dz / dist) * step, z: helper.z + (-dx / dist) * step })
+  for (const dest of tries) {
+    const moved = slide(helper.x, helper.z, dest.x - helper.x, dest.z - helper.z, HELPER_RADIUS, obstacles, bounds)
+    if (Math.hypot(moved.x - helper.x, moved.z - helper.z) > 0.01) {
+      helper.x = moved.x
+      helper.z = moved.z
+      helper.moving = true
+      helper.bestDist = Math.hypot(tx - helper.x, tz - helper.z)
+      if (orbit) {
+        helper.bypassX = orbit.x
+        helper.bypassZ = orbit.z
+      }
+      return
+    }
+  }
 }
 
 function noteHelperProgress(helper: HelperState, dist: number, dt: number): boolean {

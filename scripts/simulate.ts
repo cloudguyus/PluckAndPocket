@@ -33,6 +33,7 @@ import { BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, FEEDERS, PADS, STAND_BODY, STAND
 import {
   FarmSim,
   TUNE,
+  applyDoubleFarm,
   coinValueSum,
   doubleFarmBlock,
   farmBounds,
@@ -878,6 +879,118 @@ function helpersCommitAndUnload(): void {
   }
   check(shared / frames < 0.05, 'three farmhands rarely share the same crop plot')
   check(homeSweeps === 0 || homeFull === homeSweeps, 'a claimed hay row is finished before the farmhand leaves')
+
+  unstickPinnedHelpers()
+  doubledCrewNeverStaysStuck()
+}
+
+function doubledReady(hustle: number, standStorage: number): FarmSim {
+  const sim = new FarmSim()
+  maxEverything(sim)
+  sim.state.upgrades.farmhands = 3
+  sim.state.upgrades.hustle = hustle
+  sim.state.upgrades.standStorage = standStorage
+  syncHelpers(sim.state)
+  applyDoubleFarm(sim.state)
+  sim.state.coins = 2500
+  return sim
+}
+
+function unstickPinnedHelpers(): void {
+  const coop = doubledReady(3, 4)
+  const hand = coop.state.helpers[2]
+  if (!hand) throw new Error('missing pinned hand')
+  for (const crop of coop.state.crops) crop.growth = crop.plot === 'berries' ? 1 : 0
+  hand.x = 4.6
+  hand.z = 4.55
+  hand.carry = []
+  hand.cooldown = 0
+  hand.job = { kind: 'harvestPlot', plot: 'berries' }
+  let leftCoop = false
+  for (let i = 0; i < 3 * 60; i++) {
+    for (const crop of coop.state.crops) {
+      if (crop.plot === 'berries') crop.growth = 1
+    }
+    coop.tick(1 / 60, 0, 0)
+    if (Math.hypot(hand.x - 4.6, hand.z - 4.55) > 0.35) leftCoop = true
+  }
+  check(leftCoop, 'a farmhand wedged south of the coop unsticks and leaves')
+
+  const scare = doubledReady(3, 0)
+  const walker = scare.state.helpers[2]
+  if (!walker) throw new Error('missing scarecrow hand')
+  for (const crop of scare.state.crops) crop.growth = 0
+  walker.x = -2.33
+  walker.z = 2.35
+  walker.carry = ['hay', 'hay']
+  walker.cooldown = 0
+  walker.job = { kind: 'feedPen', plot: 'pasture2' }
+  let leftScare = false
+  for (let i = 0; i < 3 * 60; i++) {
+    scare.tick(1 / 60, 0, 0)
+    if (Math.hypot(walker.x + 2.33, walker.z - 2.35) > 0.35) leftScare = true
+  }
+  check(leftScare, 'a farmhand wedged beside the scarecrow unsticks and leaves')
+}
+
+function helperTravelTarget(sim: FarmSim, helper: FarmState['helpers'][number]): { x: number; z: number } | null {
+  const job = helper.job
+  if (job.kind === 'unloadStand') return STAND_POINT
+  if (job.kind === 'feedPen' && (job.plot === 'coop' || job.plot === 'pasture' || job.plot === 'coop2' || job.plot === 'pasture2')) {
+    return FEEDERS[job.plot]
+  }
+  if (job.kind === 'collectPen' && job.plot) {
+    const ready = sim.state.animals.find((animal) => animal.plot === job.plot && animal.ready)
+    return ready ? { x: ready.x, z: ready.z } : null
+  }
+  if (job.kind === 'harvestPlot' && job.plot) {
+    const ripe = sim.state.crops.find((crop) => crop.plot === job.plot && crop.growth >= 1)
+    if (ripe) return { x: ripe.x, z: ripe.z }
+    const row = sim.state.crops.filter((crop) => crop.plot === job.plot)
+    if (row.length === 0) return null
+    return {
+      x: row.reduce((sum, crop) => sum + crop.x, 0) / row.length,
+      z: row.reduce((sum, crop) => sum + crop.z, 0) / row.length,
+    }
+  }
+  return null
+}
+
+function doubledCrewNeverStaysStuck(): void {
+  const configs = [
+    { hustle: 0, standStorage: 0, label: 'hustle 0 stand 200' },
+    { hustle: 0, standStorage: 4, label: 'hustle 0 stand 1000' },
+    { hustle: 3, standStorage: 0, label: 'hustle 3 stand 200' },
+    { hustle: 3, standStorage: 4, label: 'hustle 3 stand 1000' },
+  ] as const
+  for (const config of configs) {
+    const sim = doubledReady(config.hustle, config.standStorage)
+    check(sim.state.farmDoubled, `${config.label} starts on the doubled farm`)
+    const last = sim.state.helpers.map((helper) => ({ x: helper.x, z: helper.z }))
+    const still = sim.state.helpers.map(() => 0)
+    let worst = 0
+    let worstNote = ''
+    const step = 1 / 60
+    for (let i = 0; i < 180 * 60; i++) {
+      const t = i / 60
+      sim.placePlayer(Math.sin(t * 0.37) * 3.2, 2.2 + Math.cos(t * 0.23) * 7)
+      if (config.standStorage === 4 && sim.state.stand.hay < 40) sim.state.stand.hay = 200
+      sim.tick(step, 0, 0)
+      sim.state.helpers.forEach((helper, index) => {
+        const moved = Math.hypot(helper.x - last[index].x, helper.z - last[index].z)
+        last[index] = { x: helper.x, z: helper.z }
+        const target = helperTravelTarget(sim, helper)
+        const traveling = Boolean(target && helper.job.kind !== 'idle' && Math.hypot(target.x - helper.x, target.z - helper.z) > 0.7)
+        if (traveling && moved < 0.003) still[index] += step
+        else still[index] = 0
+        if (still[index] > worst) {
+          worst = still[index]
+          worstNote = `${helper.id} ${helper.job.kind}:${helper.job.plot} at ${helper.x.toFixed(2)},${helper.z.toFixed(2)}`
+        }
+      })
+    }
+    check(worst <= 5, `${config.label} keeps every traveling farmhand moving (${worst.toFixed(2)}s ${worstNote})`)
+  }
 }
 
 function standStorageScales(): void {

@@ -190,6 +190,7 @@ export function fromSave(raw: unknown): FarmState {
         bypass: 0,
         bypassX: 0,
         bypassZ: 0,
+        stuck: 0,
         job: { kind: 'idle', plot: null },
       })
     }
