@@ -1,15 +1,19 @@
 import * as THREE from 'three'
-import { PLOTS, standBadgeText } from './economy'
+import { PLOTS, standBadgeText, standCap } from './economy'
 import {
   ANIMALS,
+  ANIMALS_NORTH,
   BOARD,
   CASHIER_POINT,
   COOP_BODY,
+  COOP_BODY_NORTH,
   CROPS,
+  CROPS_NORTH,
   FEEDERS,
   PADS,
   SCARECROW,
   STAND_BODY,
+  fenceRect,
 } from './layout'
 import type { FarmState, SimEvent } from './sim'
 import { ITEM_IDS, type ItemId, type PlotId } from './types'
@@ -60,6 +64,14 @@ interface StandBadge {
   tex: THREE.CanvasTexture
 }
 
+interface FloatNote {
+  sprite: THREE.Sprite
+  canvas: HTMLCanvasElement
+  ctx: CanvasRenderingContext2D
+  tex: THREE.CanvasTexture
+  life: number
+}
+
 /** Goods sit on the road-facing shelf, in front of the awning, then in the open crates. */
 const STAND_SPOTS: readonly { x: number; y: number; z: number }[] = [
   ...[0, 1, 2].flatMap((layer) =>
@@ -106,11 +118,17 @@ export class World {
   private readonly pads: PadView[] = []
   private readonly coinPool: THREE.Mesh[] = []
   private readonly motes: Mote[] = []
+  private readonly notes: FloatNote[] = []
   private readonly eggs = new Map<string, THREE.Object3D>()
   private readonly chickens: THREE.Group[] = []
   private readonly cows: THREE.Group[] = []
-  private readonly coop: THREE.Group
-  private readonly pasture: THREE.Group
+  private cropBits: THREE.Object3D[] = []
+  private coop: THREE.Group
+  private pasture: THREE.Group
+  private coopNorth: THREE.Group | null = null
+  private pastureNorth: THREE.Group | null = null
+  private fence: THREE.InstancedMesh | null = null
+  private trees: THREE.Group[] = []
   private readonly standGoods: THREE.Mesh[] = []
   private readonly focus = new THREE.Vector3(0.15, 0, -0.2)
   private readonly look = new THREE.Vector3()
@@ -122,6 +140,8 @@ export class World {
   private reduced: boolean
   private time = 0
   private cashierHop = 0
+  private farmDoubled = false
+  private viewHalf = 5.15
 
   constructor(canvas: HTMLCanvasElement) {
     const coarse = window.matchMedia('(pointer: coarse)').matches
@@ -157,17 +177,17 @@ export class World {
     this.scene.add(this.sun.target)
 
     this.buildGround()
-    this.buildFence()
-    this.buildTrees()
+    this.buildFence(false)
+    this.buildTrees(false)
     this.scene.add(buildStand())
     this.scene.add(buildBoard())
     this.scene.add(buildScarecrow())
-    this.coop = buildCoop()
+    this.coop = buildCoop(COOP_BODY.x, COOP_BODY.z)
     this.scene.add(this.coop)
-    this.pasture = buildPasture()
+    this.pasture = buildPasture(FEEDERS.pasture.x, FEEDERS.pasture.z, FEEDERS.coop.x, FEEDERS.coop.z)
     this.scene.add(this.pasture)
-    this.buildCrops()
-    this.buildAnimals()
+    this.buildCrops(CROPS)
+    this.buildAnimals(ANIMALS)
     this.buildPads()
     this.player = makePerson({ shirt: 0x3d8ebf, pants: 0x3a4e86, hat: 0xf0d36b, skin: 0xf0c3a0, pack: true })
     this.scene.add(this.player.group)
@@ -177,7 +197,7 @@ export class World {
       this.scene.add(rig.group)
       return rig
     })
-    this.customers = [0xd4654a, 0x7a6bb5, 0x3aa0b8, 0xe0a15a].map((shirt) => {
+    this.customers = [0xd4654a, 0x7a6bb5, 0x3aa0b8, 0xe0a15a, 0xc47a4a, 0x5b8f6a, 0xb85a7a, 0x4a7ab8, 0xd4a04a, 0x6a5aa8, 0x3a9a88, 0xc46858].map((shirt) => {
       const rig = makePerson({ shirt, pants: 0x4d4458, hat: 0xf4efe4, skin: 0xf0c3a0, pack: false })
       rig.group.visible = false
       this.scene.add(rig.group)
@@ -195,6 +215,7 @@ export class World {
     this.scene.add(this.cashier.group)
     this.buildCoinPool()
     this.buildMotes()
+    this.buildNotes()
     this.buildStandGoods()
     const stand = this.scene.children.find((child) => child.name === 'stand')
     if (!stand) throw new Error('stand')
@@ -211,7 +232,7 @@ export class World {
     this.renderer.setPixelRatio(dpr)
     this.renderer.setSize(width, height, false)
     const aspect = width / height
-    const halfW = 5.15
+    const halfW = this.viewHalf
     if (aspect < 1) {
       this.camera.left = -halfW
       this.camera.right = halfW
@@ -228,6 +249,7 @@ export class World {
 
   sync(state: FarmState, events: readonly SimEvent[], dt: number): void {
     this.time += dt
+    if (state.farmDoubled !== this.farmDoubled) this.rebuildYard(state.farmDoubled)
     for (const event of events) this.onEvent(state, event)
     this.syncCrops(state, dt)
     this.syncPads(state)
@@ -237,18 +259,22 @@ export class World {
     this.syncAnimals(state)
     this.coop.visible = state.plots.coop.unlocked
     this.pasture.visible = state.plots.pasture.unlocked
-    this.cashier.group.visible = state.upgrades.cashier > 0
+    if (this.coopNorth) this.coopNorth.visible = state.plots.coop2.unlocked
+    if (this.pastureNorth) this.pastureNorth.visible = state.plots.pasture2.unlocked
+    this.cashier.group.visible = state.upgrades.cashier > 0 || state.upgrades.autoBank > 0
     if (this.cashier.group.visible) {
       this.cashierHop = Math.max(0, this.cashierHop - dt)
       poseRig(this.cashier, this.time * 2, false, 0, this.reduced)
       this.cashier.group.position.set(CASHIER_POINT.x, this.cashierHop * 0.18, CASHIER_POINT.z)
     }
     this.syncMotes(dt)
+    this.syncNotes(dt)
     this.follow(state, dt)
     this.renderer.render(this.scene, this.camera)
   }
 
   destroy(): void {
+    this.clearYardExtras()
     this.renderer.dispose()
   }
 
@@ -271,6 +297,12 @@ export class World {
       this.burst(event.x, event.z, 0xf0b429, 8)
     } else if (event.type === 'buy') {
       this.cashierHop = 1
+    } else if (event.type === 'bank') {
+      this.cashierHop = 1
+      this.burst(event.x, event.z, 0xf0b429, 5)
+      this.floatNote(event.x, event.z, `+${event.value}`)
+    } else if (event.type === 'expand') {
+      this.burst(0, 8.4, 0xf0b429, 10)
     } else if (event.type === 'ready') {
       this.burst(event.x, event.z, event.item === 'egg' ? 0xf6f1e6 : 0xd7ecff, 3)
     }
@@ -360,7 +392,7 @@ export class World {
       mesh.position.set(spot.x, spot.y, spot.z)
       mesh.rotation.set(item === 'corn' ? 0.5 : 0, index * 0.4, 0)
     })
-    const label = standBadgeText(state.stand)
+    const label = standBadgeText(state.stand, standCap(state.upgrades))
     if (label === this.standLabel) return
     this.standLabel = label
     const badge = this.standBadge
@@ -435,8 +467,9 @@ export class World {
 
   private follow(state: FarmState, dt: number): void {
     const blend = 1 - Math.exp(-4.5 * dt)
+    const maxZ = state.farmDoubled ? 16.4 : 4.4
     this.focus.x += (clamp(state.player.x, -2.4, 2.4) - this.focus.x) * blend
-    this.focus.z += (clamp(state.player.z, -1.4, 4.4) - this.focus.z) * blend
+    this.focus.z += (clamp(state.player.z, -1.4, maxZ) - this.focus.z) * blend
     this.look.set(this.focus.x, 0.15, this.focus.z + 0.6)
     this.camGoal.set(this.look.x - 9.4, 12.6, this.look.z - 9.4)
     this.camera.position.lerp(this.camGoal, blend)
@@ -444,6 +477,91 @@ export class World {
     this.sun.position.set(this.focus.x + 7, 15, this.focus.z + 4)
     this.sun.target.position.set(this.focus.x, 0, this.focus.z)
     this.sun.target.updateMatrixWorld()
+    const shadow = state.farmDoubled ? 16 : 10
+    if (this.sun.shadow.camera.top !== shadow) {
+      this.sun.shadow.camera.left = -shadow
+      this.sun.shadow.camera.right = shadow
+      this.sun.shadow.camera.top = shadow
+      this.sun.shadow.camera.bottom = -shadow
+      this.sun.shadow.camera.far = state.farmDoubled ? 56 : 40
+      this.sun.shadow.camera.updateProjectionMatrix()
+    }
+  }
+
+  private rebuildYard(doubled: boolean): void {
+    this.farmDoubled = doubled
+    this.viewHalf = doubled ? 6.05 : 5.15
+    this.scene.fog = new THREE.Fog(SKY, doubled ? 34 : 26, doubled ? 68 : 52)
+    this.resize()
+    this.clearYardExtras()
+    this.buildFence(doubled)
+    this.buildTrees(doubled)
+    this.scene.remove(this.coop)
+    this.scene.remove(this.pasture)
+    this.coop = buildCoop(COOP_BODY.x, COOP_BODY.z)
+    this.pasture = buildPasture(FEEDERS.pasture.x, FEEDERS.pasture.z, FEEDERS.coop.x, FEEDERS.coop.z)
+    this.scene.add(this.coop)
+    this.scene.add(this.pasture)
+    this.chickens.length = 0
+    this.cows.length = 0
+    this.eggs.clear()
+    this.crops.clear()
+    this.buildCrops(CROPS)
+    this.buildAnimals(ANIMALS)
+    if (doubled) {
+      this.coopNorth = buildCoop(COOP_BODY_NORTH.x, COOP_BODY_NORTH.z)
+      this.pastureNorth = buildPasture(FEEDERS.pasture2.x, FEEDERS.pasture2.z, FEEDERS.coop2.x, FEEDERS.coop2.z)
+      this.scene.add(this.coopNorth)
+      this.scene.add(this.pastureNorth)
+      this.buildCrops(CROPS_NORTH)
+      this.buildAnimals(ANIMALS_NORTH)
+    }
+  }
+
+  private clearYardExtras(): void {
+    if (this.fence) {
+      this.scene.remove(this.fence)
+      this.fence.geometry.dispose()
+      this.fence = null
+    }
+    for (const tree of this.trees) {
+      this.scene.remove(tree)
+      disposeObject(tree)
+    }
+    this.trees = []
+    for (const bit of this.cropBits) {
+      this.scene.remove(bit)
+      disposeObject(bit)
+    }
+    this.cropBits = []
+    for (const hen of this.chickens) {
+      this.scene.remove(hen)
+      disposeObject(hen)
+    }
+    for (const cow of this.cows) {
+      this.scene.remove(cow)
+      disposeObject(cow)
+    }
+    this.chickens.length = 0
+    this.cows.length = 0
+    if (this.coop) {
+      this.scene.remove(this.coop)
+      disposeObject(this.coop)
+    }
+    if (this.pasture) {
+      this.scene.remove(this.pasture)
+      disposeObject(this.pasture)
+    }
+    if (this.coopNorth) {
+      this.scene.remove(this.coopNorth)
+      disposeObject(this.coopNorth)
+      this.coopNorth = null
+    }
+    if (this.pastureNorth) {
+      this.scene.remove(this.pastureNorth)
+      disposeObject(this.pastureNorth)
+      this.pastureNorth = null
+    }
   }
 
   private buildGround(): void {
@@ -470,7 +588,8 @@ export class World {
     this.scene.add(road)
   }
 
-  private buildFence(): void {
+  private buildFence(doubled: boolean): void {
+    const rect = fenceRect(doubled)
     const posts: THREE.Vector3[] = []
     const addLine = (x0: number, z0: number, x1: number, z1: number, gap = false) => {
       const len = Math.hypot(x1 - x0, z1 - z0)
@@ -483,10 +602,10 @@ export class World {
         posts.push(new THREE.Vector3(x, 0, z))
       }
     }
-    addLine(-5.7, -4.2, 5.7, -4.2, true)
-    addLine(-5.7, 7.5, 5.7, 7.5)
-    addLine(-5.7, -4.2, -5.7, 7.5)
-    addLine(5.7, -4.2, 5.7, 7.5)
+    addLine(rect.minX, rect.minZ, rect.maxX, rect.minZ, true)
+    addLine(rect.minX, rect.maxZ, rect.maxX, rect.maxZ)
+    addLine(rect.minX, rect.minZ, rect.minX, rect.maxZ)
+    addLine(rect.maxX, rect.minZ, rect.maxX, rect.maxZ)
     const geo = new THREE.BoxGeometry(0.12, 0.62, 0.12)
     geo.translate(0, 0.31, 0)
     const mesh = new THREE.InstancedMesh(geo, lambert(0x8a5a32), posts.length)
@@ -498,23 +617,31 @@ export class World {
       dummy.updateMatrix()
       mesh.setMatrixAt(index, dummy.matrix)
     })
+    this.fence = mesh
     this.scene.add(mesh)
   }
 
-  private buildTrees(): void {
+  private buildTrees(doubled: boolean): void {
     const spots = [
       [-6.5, -3.1],
       [6.4, -2.6],
-      [6.6, 8],
       [-6.6, 6.4],
-      [0.2, 8.5],
       [-6.3, 1.2],
     ]
-    for (const [x, z] of spots) this.scene.add(buildTree(x, z))
+    if (doubled) {
+      spots.push([-6.6, 12.4], [6.5, 13.2], [-6.4, 18.6], [6.6, 19.4], [0.1, 20.2], [-6.2, 15.4], [6.6, 8.8])
+    } else {
+      spots.push([6.6, 8], [0.2, 8.5])
+    }
+    for (const [x, z] of spots) {
+      const tree = buildTree(x, z)
+      this.scene.add(tree)
+      this.trees.push(tree)
+    }
   }
 
-  private buildCrops(): void {
-    CROPS.forEach((spot, index) => {
+  private buildCrops(spots: readonly { id: string; kind: string; x: number; z: number; growth: number }[]): void {
+    spots.forEach((spot, index) => {
       const soil = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.5, 0.08, 10), lambert(0xc9955c))
       soil.position.set(spot.x, 0.05, spot.z)
       soil.receiveShadow = true
@@ -525,12 +652,13 @@ export class World {
       const weeds = buildWeeds()
       weeds.position.set(spot.x, 0.1, spot.z)
       this.scene.add(weeds)
+      this.cropBits.push(soil, plant, weeds)
       this.crops.set(spot.id, { plant, weeds, shown: spot.growth, pop: 0, phase: index * 0.7 })
     })
   }
 
-  private buildAnimals(): void {
-    for (const animal of ANIMALS) {
+  private buildAnimals(spots: readonly { id: string; kind: string; x: number; z: number }[]): void {
+    for (const animal of spots) {
       if (animal.kind === 'chicken') {
         const hen = buildChicken()
         hen.position.set(animal.x, 0, animal.z)
@@ -559,10 +687,6 @@ export class World {
         this.eggs.set(animal.id, bottle)
       }
     }
-    const feeder = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.28, 0.42), lambert(0x8a5a32))
-    feeder.position.set(FEEDERS.coop.x, 0.16, FEEDERS.coop.z)
-    feeder.castShadow = true
-    this.scene.add(feeder)
   }
 
   private buildPads(): void {
@@ -617,6 +741,53 @@ export class World {
     }
   }
 
+  private buildNotes(): void {
+    for (let i = 0; i < 6; i++) {
+      const canvas = document.createElement('canvas')
+      canvas.width = 128
+      canvas.height = 64
+      const ctx = canvas.getContext('2d')
+      if (!ctx) continue
+      const tex = new THREE.CanvasTexture(canvas)
+      tex.colorSpace = THREE.SRGBColorSpace
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
+      sprite.visible = false
+      sprite.scale.set(1.1, 0.55, 1)
+      this.scene.add(sprite)
+      this.notes.push({ sprite, canvas, ctx, tex, life: 0 })
+    }
+  }
+
+  private floatNote(x: number, z: number, text: string): void {
+    const note = this.notes.find((entry) => entry.life <= 0)
+    if (!note) return
+    note.life = 0.85
+    note.ctx.clearRect(0, 0, 128, 64)
+    note.ctx.fillStyle = 'rgba(255,248,236,0.94)'
+    roundRect(note.ctx, 8, 10, 112, 44, 18)
+    note.ctx.fill()
+    note.ctx.fillStyle = '#8a5a12'
+    note.ctx.font = '700 28px sans-serif'
+    note.ctx.textAlign = 'center'
+    note.ctx.textBaseline = 'middle'
+    note.ctx.fillText(text, 64, 34)
+    note.tex.needsUpdate = true
+    note.sprite.visible = true
+    note.sprite.position.set(x, 1.35, z)
+  }
+
+  private syncNotes(dt: number): void {
+    for (const note of this.notes) {
+      if (note.life <= 0) {
+        note.sprite.visible = false
+        continue
+      }
+      note.life -= dt
+      note.sprite.position.y += dt * 0.7
+      note.sprite.visible = note.life > 0
+    }
+  }
+
   private buildStandGoods(): void {
     const stand = this.scene.children.find((child) => child.name === 'stand')
     if (!stand) return
@@ -630,8 +801,8 @@ export class World {
   }
 }
 
-const BADGE_W = 640
-const BADGE_H = 128
+const BADGE_W = 768
+const BADGE_H = 220
 
 function buildStandBadge(stand: THREE.Object3D): StandBadge {
   const canvas = document.createElement('canvas')
@@ -642,8 +813,8 @@ function buildStandBadge(stand: THREE.Object3D): StandBadge {
   const tex = new THREE.CanvasTexture(canvas)
   tex.colorSpace = THREE.SRGBColorSpace
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
-  sprite.position.set(0, 2.48, -0.35)
-  sprite.scale.set(2.85, 2.85 * (BADGE_H / BADGE_W), 1)
+  sprite.position.set(0, 2.92, -0.2)
+  sprite.scale.set(5.7, 5.7 * (BADGE_H / BADGE_W), 1)
   sprite.visible = false
   sprite.renderOrder = 2
   stand.add(sprite)
@@ -923,9 +1094,9 @@ function buildScarecrow(): THREE.Group {
   return group
 }
 
-function buildCoop(): THREE.Group {
+function buildCoop(x: number, z: number): THREE.Group {
   const group = new THREE.Group()
-  group.position.set(COOP_BODY.x, 0, COOP_BODY.z)
+  group.position.set(x, 0, z)
   const body = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.05, 1.2), lambert(0xf4efe4))
   body.position.y = 0.62
   body.castShadow = true
@@ -940,13 +1111,23 @@ function buildCoop(): THREE.Group {
   return group
 }
 
-function buildPasture(): THREE.Group {
+function buildPasture(troughX: number, troughZ: number, feederX: number, feederZ: number): THREE.Group {
   const group = new THREE.Group()
   const trough = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.28, 0.4), lambert(0x8aa4b0))
-  trough.position.set(FEEDERS.pasture.x, 0.16, FEEDERS.pasture.z)
+  trough.position.set(troughX, 0.16, troughZ)
   trough.castShadow = true
-  group.add(trough)
+  const feeder = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.28, 0.42), lambert(0x8a5a32))
+  feeder.position.set(feederX, 0.16, feederZ)
+  feeder.castShadow = true
+  group.add(trough, feeder)
   return group
+}
+
+function disposeObject(root: THREE.Object3D): void {
+  root.traverse((child) => {
+    const mesh = child as THREE.Mesh
+    if (mesh.geometry) mesh.geometry.dispose()
+  })
 }
 
 function buildChicken(): THREE.Group {
@@ -1119,22 +1300,22 @@ function paintStandBadge(ctx: CanvasRenderingContext2D, text: string): void {
   ctx.clearRect(0, 0, BADGE_W, BADGE_H)
   const parts = text.split(' · ')
   const maxW = BADGE_W - 72
-  let font = 58
+  let font = 56
   let lines = [text]
-  while (font >= 30) {
+  while (font >= 32) {
     ctx.font = `700 ${font}px sans-serif`
     lines = wrapBadge(ctx, parts, maxW)
     const widest = Math.max(...lines.map((line) => ctx.measureText(line).width))
-    if (widest <= maxW && lines.length <= 2) break
-    font -= 4
+    if (widest <= maxW && lines.length <= 3) break
+    font -= 2
   }
   ctx.font = `700 ${font}px sans-serif`
-  const lineH = font + 10
-  const pillH = Math.min(BADGE_H - 12, lines.length * lineH + 28)
+  const lineH = font + 8
+  const pillH = Math.min(BADGE_H - 10, lines.length * lineH + 24)
   const pillW = BADGE_W - 16
   const y = (BADGE_H - pillH) / 2
   ctx.fillStyle = 'rgba(255,248,236,0.96)'
-  roundRect(ctx, 8, y, pillW, pillH, pillH / 2)
+  roundRect(ctx, 8, y, pillW, pillH, Math.min(28, pillH / 2))
   ctx.fill()
   ctx.fillStyle = '#245024'
   ctx.textAlign = 'center'

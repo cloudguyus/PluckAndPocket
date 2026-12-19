@@ -310,6 +310,13 @@ button:focus-visible {
 
 .shop-item:disabled { opacity: 0.55; }
 
+.expand-item {
+  border-color: #d7b56a;
+  background: #fff6df;
+}
+
+.expand-item.locked { opacity: 0.72; }
+
 .shop-item-top {
   display: flex;
   justify-content: space-between;

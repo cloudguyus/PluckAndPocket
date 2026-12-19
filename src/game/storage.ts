@@ -1,4 +1,5 @@
 import {
+  HELPER_CARRY,
   PLOTS,
   carryCap,
   emptyStand,
@@ -10,6 +11,8 @@ import {
 } from './economy'
 import { ITEM_IDS, PLOT_IDS, isItemId, isUpgradeId, type ItemId, type PlotId } from './types'
 import {
+  applyDoubleFarm,
+  ensureFarmLayout,
   freshState,
   syncHelpers,
   type AnimalState,
@@ -34,6 +37,7 @@ interface SaveFile {
   muted: boolean
   customerTimer: number
   nextId: number
+  farmDoubled: boolean
   player: { x: number; z: number; yaw: number; carry: ItemId[]; cooldown: number; movedOnce: boolean }
   plots: Record<PlotId, { paid: number; unlocked: boolean }>
   crops: { id: string; growth: number }[]
@@ -46,6 +50,8 @@ interface SaveFile {
 }
 
 export function toSave(state: FarmState): SaveFile {
+  const plots = {} as SaveFile['plots']
+  for (const id of PLOT_IDS) plots[id] = { ...state.plots[id] }
   return {
     v: 1,
     seed: state.seed >>> 0,
@@ -53,6 +59,7 @@ export function toSave(state: FarmState): SaveFile {
     muted: state.muted === true,
     customerTimer: state.customerTimer,
     nextId: state.nextId,
+    farmDoubled: state.farmDoubled === true,
     player: {
       x: state.player.x,
       z: state.player.z,
@@ -61,14 +68,7 @@ export function toSave(state: FarmState): SaveFile {
       cooldown: state.player.cooldown,
       movedOnce: state.player.movedOnce === true,
     },
-    plots: {
-      home: { ...state.plots.home },
-      corn: { ...state.plots.corn },
-      coop: { ...state.plots.coop },
-      flowers: { ...state.plots.flowers },
-      berries: { ...state.plots.berries },
-      pasture: { ...state.plots.pasture },
-    },
+    plots,
     crops: state.crops.map((crop) => ({ id: crop.id, growth: crop.growth })),
     animals: state.animals.map((animal) => ({
       id: animal.id,
@@ -107,6 +107,7 @@ export function fromSave(raw: unknown): FarmState {
   state.muted = data.muted === true
   state.customerTimer = num(data.customerTimer, 0, 30, state.customerTimer)
   state.nextId = int(data.nextId, 1, 1_000_000_000, state.nextId)
+  state.farmDoubled = data.farmDoubled === true
 
   if (data.player && typeof data.player === 'object') {
     state.player.x = num(data.player.x, -30, 30, state.player.x)
@@ -123,11 +124,14 @@ export function fromSave(raw: unknown): FarmState {
       if (!plot || typeof plot !== 'object') continue
       const cost = PLOTS[id].cost
       state.plots[id].paid = int(plot.paid, 0, Math.max(0, cost), 0)
-      state.plots[id].unlocked = plot.unlocked === true || state.plots[id].paid >= cost
+      state.plots[id].unlocked = plot.unlocked === true || (cost > 0 && state.plots[id].paid >= cost)
     }
   }
   state.plots.home.unlocked = true
   state.plots.home.paid = 0
+
+  if (state.farmDoubled) applyDoubleFarm(state)
+  else ensureFarmLayout(state)
 
   if (Array.isArray(data.crops)) {
     const growthById = new Map<string, number>()
@@ -175,7 +179,7 @@ export function fromSave(raw: unknown): FarmState {
         x: num(helper.x, -30, 30, 0),
         z: num(helper.z, -30, 30, 0),
         yaw: num(helper.yaw, -20, 20, 0),
-        carry: itemList(helper.carry).slice(0, 8),
+        carry: itemList(helper.carry).slice(0, HELPER_CARRY),
         cooldown: num(helper.cooldown, 0, 5, 0),
         walk: 0,
         moving: false,
@@ -186,6 +190,7 @@ export function fromSave(raw: unknown): FarmState {
         bypass: 0,
         bypassX: 0,
         bypassZ: 0,
+        job: { kind: 'idle', plot: null },
       })
     }
   }
@@ -268,7 +273,7 @@ function readStand(value: unknown): Record<ItemId, number> {
   if (!value || typeof value !== 'object') return stand
   for (const [key, entry] of Object.entries(value)) {
     if (!isItemId(key)) continue
-    stand[key] = int(entry, 0, 500, 0)
+    stand[key] = int(entry, 0, 1000, 0)
   }
   return stand
 }

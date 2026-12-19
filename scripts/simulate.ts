@@ -1,9 +1,13 @@
 import {
+  ADVERTISE_SPAWN,
   BOOT_SPEEDS,
-  CASHIER_SPAWN,
+  CASHIER_WAIT,
+  CUSTOMER_CAPS,
+  DOUBLE_FARM_COST,
   FEED_NEED,
   GROW_SECONDS,
   HAND_INTERVALS,
+  HELPER_CARRY,
   HUSTLE_MULT,
   PLOTS,
   POCKET_CAPS,
@@ -15,18 +19,30 @@ import {
   acceptsFeed,
   buyBlock,
   carryCap,
+  customerCap,
   harvestInterval,
   harvestRadius,
   maxLevel,
   moveSpeed,
+  spawnInterval,
   standBadgeText,
   standCap,
   upgradeCosts,
 } from '../src/game/economy'
-import { BOUNDS, CUSTOMER_ROAD, FEEDERS, PADS, STAND_BODY, STAND_POINT } from '../src/game/layout'
-import { FarmSim, TUNE, coinValueSum, syncHelpers, wealth, type CustomerState, type FarmState } from '../src/game/sim'
+import { BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, FEEDERS, PADS, STAND_BODY, STAND_POINT, customerSlot } from '../src/game/layout'
+import {
+  FarmSim,
+  TUNE,
+  coinValueSum,
+  doubleFarmBlock,
+  farmBounds,
+  syncHelpers,
+  wealth,
+  type CustomerState,
+  type FarmState,
+} from '../src/game/sim'
 import { SAVE_KEY, type StorageLike, clearState, fromSave, loadState, toSave, writeState } from '../src/game/storage'
-import { UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
+import { BASE_PLOT_IDS, UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
 
 let failures = 0
 let passed = 0
@@ -75,7 +91,13 @@ function economyLocks(): void {
   check(PLOTS.berries.cost === 240 && PLOTS.pasture.cost === 420 && PLOTS.home.cost === 0, 'later plot costs')
   check(POCKET_CAPS[0] === 5 && POCKET_CAPS[POCKET_CAPS.length - 1] === 30, 'pocket caps')
   check(BOOT_SPEEDS[0] === 3.5 && HAND_INTERVALS[0] === 0.22 && REACH_RADII[0] === 0.95, 'base skills')
-  check(STAND_CAPS[0] === 12 && CASHIER_SPAWN[0] === 2.05, 'base stand')
+  check(STAND_CAPS[0] === 200 && STAND_CAPS[STAND_CAPS.length - 1] === 1000, 'stand storage caps')
+  check(STAND_CAPS.join(',') === '200,400,600,800,1000', 'stand storage steps by 200')
+  check(ADVERTISE_SPAWN[0] === 2.05 && ADVERTISE_SPAWN.length === 11, 'advertise spawn curve')
+  check(CUSTOMER_CAPS[0] === 2 && CUSTOMER_CAPS[CUSTOMER_CAPS.length - 1] === 12, 'advertise customer caps')
+  check(CASHIER_WAIT[0] === 0.3 && CASHIER_WAIT[CASHIER_WAIT.length - 1] === 0.12, 'cashier checkout curve')
+  check(HELPER_CARRY >= 6, 'farmhands can carry a full plot')
+  check(DOUBLE_FARM_COST === 10000, 'double farm costs 10k')
   check(HUSTLE_MULT[0] === 1, 'base hustle')
   let priced = Infinity
   for (const id of SELL_PRIORITY) {
@@ -175,7 +197,7 @@ function stockingAndSales(): void {
   sim.state.player.carry = ['corn']
   sim.state.player.cooldown = 0
   sim.tick(0.05, 0, 0)
-  check(sim.state.player.carry[0] === 'corn' && sim.state.stand.hay === 12, 'a full stand refuses more goods')
+  check(sim.state.player.carry[0] === 'corn' && sim.state.stand.hay === 200, 'a full stand refuses more goods')
 
   sim.state.stand = { hay: 4, corn: 0, flower: 0, berry: 0, egg: 1, milk: 0 }
   sim.state.customers = []
@@ -293,7 +315,9 @@ function padsAndUpgrades(): void {
   sim.buy('reach')
   check(harvestRadius(sim.state.upgrades) === REACH_RADII[1], 'reach grows')
   sim.buy('cashier')
-  check(standCap(sim.state.upgrades) === STAND_CAPS[1], 'cashier expands the stand')
+  check(standCap(sim.state.upgrades) === STAND_CAPS[0], 'cashier no longer expands the stand')
+  check(sim.buy('standStorage'), 'stand storage buys')
+  check(standCap(sim.state.upgrades) === STAND_CAPS[1], 'stand storage expands the stand')
   for (let i = 0; i < 8; i++) sim.buy('pockets')
   check(sim.state.upgrades.pockets === maxLevel('pockets'), 'pockets stop at max')
   check(carryCap(sim.state.upgrades) === 30, 'max pockets hold 30')
@@ -411,12 +435,17 @@ function customersStayOffTheStandAndFarmer(): void {
   const empty = standBadgeText({ hay: 0, corn: 0, flower: 0, berry: 0, egg: 0, milk: 0 })
   check(empty === '', 'an empty stand has no badge text')
   check(
-    standBadgeText({ hay: 3, corn: 2, flower: 0, berry: 0, egg: 0, milk: 0 }) === 'Hay 3 · Corn 2',
+    standBadgeText({ hay: 3, corn: 2, flower: 0, berry: 0, egg: 0, milk: 0 }) === '5/200 · Hay 3 · Corn 2',
     'the stand badge lists what is stocked',
+  )
+  check(
+    standBadgeText({ hay: 180, corn: 160, flower: 140, berry: 120, egg: 200, milk: 200 }, 1000).includes('1000/1000'),
+    'the stand badge stays readable with four-digit stock',
   )
 
   const step = 1 / 60
   const rush = new FarmSim()
+  rush.state.upgrades.advertise = 3
   rush.state.upgrades.cashier = 3
   rush.state.stand = { hay: 24, corn: 4, flower: 0, berry: 0, egg: 2, milk: 0 }
   rush.state.customerTimer = 0
@@ -459,6 +488,7 @@ function customersStayOffTheStandAndFarmer(): void {
   check(line.state.customers.some((customer) => customer.phase === 'leave') || line.state.stats.sold > 0, 'buying ends in leaving')
 
   const blocked = new FarmSim()
+  blocked.state.upgrades.advertise = 3
   blocked.state.upgrades.cashier = 3
   blocked.state.stand = { hay: 12, corn: 2, flower: 0, berry: 0, egg: 0, milk: 0 }
   blocked.state.customerTimer = 0
@@ -680,7 +710,7 @@ function steer(x: number, z: number, tx: number, tz: number): { x: number; z: nu
 }
 
 function considerBuy(sim: FarmSim): void {
-  const order: UpgradeId[] = ['farmhands', 'pockets', 'cashier', 'boots', 'hands', 'reach', 'hustle', 'farmhands', 'farmhands']
+  const order: UpgradeId[] = ['farmhands', 'pockets', 'standStorage', 'advertise', 'cashier', 'boots', 'hands', 'reach', 'hustle', 'autoBank', 'farmhands', 'farmhands']
   const next = (['corn', 'coop', 'flowers', 'berries', 'pasture'] as const).find((id) => !sim.state.plots[id].unlocked)
   const reserve = next ? Math.max(0, PLOTS[next].cost - sim.state.plots[next].paid) : 0
   for (const id of order) {
@@ -701,8 +731,239 @@ function assertSane(sim: FarmSim, t: number): void {
   if (stock > standCap(state.upgrades)) failNow(`stand at ${t.toFixed(1)}`)
   if (!Number.isFinite(state.player.x) || !Number.isFinite(state.player.z)) failNow(`position at ${t.toFixed(1)}`)
   for (const helper of state.helpers) {
-    if (helper.carry.length > 4) failNow(`helper carry at ${t.toFixed(1)}`)
+    if (helper.carry.length > HELPER_CARRY) failNow(`helper carry at ${t.toFixed(1)}`)
   }
+}
+
+function helpersCommitAndUnload(): void {
+  const sim = new FarmSim()
+  sim.state.coins = 1000
+  check(sim.buy('farmhands'), 'commit test hires a farmhand')
+  sim.state.plots.corn.unlocked = true
+  sim.state.plots.coop.unlocked = true
+  for (const crop of sim.state.crops) crop.growth = crop.plot === 'home' || crop.plot === 'corn' ? 1 : 0
+  for (const animal of sim.state.animals) {
+    animal.ready = false
+    animal.feed = animal.kind === 'chicken' ? 0 : animal.feed
+  }
+  const hand = sim.state.helpers[0]
+  if (!hand) throw new Error('missing hand')
+  hand.x = -1.55
+  hand.z = 0.85
+  hand.carry = []
+  hand.cooldown = 0
+  sim.state.customerTimer = 30
+  sim.state.customers = []
+  const step = 1 / 60
+  let hayTaken = 0
+  let cornTaken = 0
+  let leftStandWithCarry = false
+  let sawUnload = false
+  let harvestedWhileUnloading = false
+  let switchedEarly = false
+  let unloadedFully = false
+  const hayIds = new Set(sim.state.crops.filter((crop) => crop.plot === 'home').map((crop) => crop.id))
+  for (let i = 0; i < 40 * 60; i++) {
+    const beforeHay = sim.state.crops.filter((crop) => hayIds.has(crop.id) && crop.growth >= 1).length
+    const beforeCorn = sim.state.crops.filter((crop) => crop.kind === 'corn' && crop.growth >= 1).length
+    sim.state.customerTimer = 30
+    sim.tick(step, 0, 0)
+    for (const crop of sim.state.crops) {
+      if (crop.plot === 'home' || crop.plot === 'corn') crop.growth = crop.growth >= 1 ? 1 : 0
+    }
+    const afterHay = sim.state.crops.filter((crop) => hayIds.has(crop.id) && crop.growth >= 1).length
+    const afterCorn = sim.state.crops.filter((crop) => crop.kind === 'corn' && crop.growth >= 1).length
+    if (afterHay < beforeHay) hayTaken += beforeHay - afterHay
+    if (afterCorn < beforeCorn) cornTaken += beforeCorn - afterCorn
+    if (hayTaken > 0 && hayTaken < 4 && cornTaken > 0) switchedEarly = true
+    if (hand.job.kind === 'unloadStand') {
+      sawUnload = true
+      if (afterHay < beforeHay || afterCorn < beforeCorn) harvestedWhileUnloading = true
+      const dist = Math.hypot(hand.x - STAND_POINT.x, hand.z - STAND_POINT.z)
+      if (hand.carry.length > 0 && dist > 1.6 && i > 8 * 60) leftStandWithCarry = true
+    }
+    if (sawUnload && hand.carry.length === 0) unloadedFully = true
+    if (hayTaken >= 4 && cornTaken >= 1 && unloadedFully) break
+  }
+  check(hayTaken >= 4, 'the farmhand sweeps the whole hay plot')
+  check(!switchedEarly, 'the farmhand stays on the hay plot until it is clear')
+  check(sawUnload, 'the farmhand enters an unloading job at the stand')
+  check(unloadedFully, 'the farmhand drops every carried item at the stand')
+  check(!leftStandWithCarry, 'the farmhand does not leave the stand with leftover goods')
+  check(!harvestedWhileUnloading, 'the farmhand does not bounce back after dropping one item')
+  check(cornTaken >= 1, 'the farmhand cycles to the next crop plot after unloading')
+
+  const stuck = new FarmSim()
+  openTheYard(stuck, 1, 3)
+  const walker = stuck.state.helpers[0]
+  const cow = stuck.state.animals.find((animal) => animal.id === 'cow-0')
+  if (!walker || !cow) throw new Error('missing walker or cow')
+  for (const crop of stuck.state.crops) crop.growth = 0
+  for (const animal of stuck.state.animals) animal.ready = animal.id === 'cow-0'
+  walker.x = 3.59
+  walker.z = 4.75
+  walker.carry = []
+  walker.cooldown = 0
+  for (let i = 0; i < 15 * 60; i++) stuck.tick(1 / 60, 0, 0)
+  check(!cow.ready, 'committed farmhands still walk around the coop at 60 fps')
+}
+
+function standStorageScales(): void {
+  const sim = new FarmSim()
+  check(standCap(sim.state.upgrades) === 200, 'base stand holds 200')
+  sim.state.coins = 5000
+  const expected = [400, 600, 800, 1000]
+  for (const cap of expected) {
+    check(sim.buy('standStorage'), `stand storage buys toward ${cap}`)
+    check(standCap(sim.state.upgrades) === cap, `stand holds ${cap}`)
+  }
+  check(!sim.buy('standStorage'), 'stand storage stops at 1000')
+  sim.state.stand.hay = 1000
+  sim.placePlayer(STAND_POINT.x, STAND_POINT.z)
+  sim.state.player.carry = ['corn']
+  sim.tick(0.05, 0, 0)
+  check(sim.state.player.carry[0] === 'corn' && sim.state.stand.hay === 1000, 'a 1000 stand refuses more goods')
+}
+
+function autoBankCreditsSales(): void {
+  const sim = new FarmSim()
+  sim.state.coins = 400
+  check(sim.buy('autoBank'), 'auto-bank buys')
+  sim.state.stand = { hay: 0, corn: 0, flower: 0, berry: 0, egg: 1, milk: 0 }
+  sim.state.customers = []
+  sim.state.customerTimer = 0
+  sim.placePlayer(0, 6)
+  const bank = sim.state.coins
+  let sold = false
+  for (let i = 0; i < 240 && !sold; i++) {
+    sim.tick(0.05, 0, 0)
+    if (sim.state.stand.egg === 0) sold = true
+  }
+  check(sold, 'auto-bank still lets a customer buy')
+  check(sim.state.coins >= bank + SELL.egg, 'auto-bank credits the sale to the purse')
+  check(coinValueSum(sim.state) === 0, 'auto-bank does not spill sale coins on the ground')
+
+  sim.state.coinsWorld.push({
+    id: 99,
+    x: STAND_POINT.x,
+    y: 0.14,
+    z: STAND_POINT.z,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    value: 7,
+    phase: 'sit',
+  })
+  const beforeSweep = sim.state.coins
+  sim.tick(0.05, 0, 0)
+  check(sim.state.coins === beforeSweep + 7, 'auto-bank sweeps coins already sitting at the stand')
+  check(!sim.state.coinsWorld.some((coin) => coin.id === 99), 'swept stand coins leave the ground')
+}
+
+function advertiseThroughputAndClearance(): void {
+  const slow = new FarmSim()
+  const fast = new FarmSim()
+  slow.state.stand.hay = 40
+  fast.state.stand.hay = 40
+  fast.state.upgrades.advertise = 10
+  check(spawnInterval(fast.state.upgrades) < spawnInterval(slow.state.upgrades), 'advertise 10 spawns faster')
+  check(customerCap(fast.state.upgrades) > customerCap(slow.state.upgrades), 'advertise 10 raises the customer cap')
+  slow.state.customerTimer = 0
+  fast.state.customerTimer = 0
+  let slowSeen = 0
+  let fastSeen = 0
+  const step = 1 / 60
+  for (let i = 0; i < 12 * 60; i++) {
+    slow.tick(step, 0, 0)
+    fast.tick(step, 0, 0)
+    slowSeen = Math.max(slowSeen, slow.state.customers.length)
+    fastSeen = Math.max(fastSeen, fast.state.customers.length)
+  }
+  check(fast.state.stats.sold > slow.state.stats.sold, 'advertise 10 sells more in the same window')
+  check(fastSeen > slowSeen, 'advertise 10 keeps more shoppers on the road')
+  check(fastSeen <= customerCap(fast.state.upgrades), 'advertise 10 respects the customer cap')
+
+  const rush = new FarmSim()
+  rush.state.upgrades.advertise = 10
+  rush.state.upgrades.cashier = 3
+  rush.state.stand = { hay: 80, corn: 20, flower: 10, berry: 10, egg: 8, milk: 4 }
+  rush.state.customerTimer = 0
+  rush.placePlayer(STAND_POINT.x, STAND_POINT.z)
+  let clip = ''
+  let peak = 0
+  for (let frame = 0; frame < 36 * 60; frame++) {
+    const intent = paceFarmer(frame)
+    rush.tick(step, intent.x, intent.z)
+    clip = noteCustomerClip(rush, clip)
+    peak = Math.max(peak, rush.state.customers.length)
+    if (rush.state.stand.hay < 10) rush.state.stand.hay = 40
+  }
+  check(clip === '', clip || 'advertise 10 customers stay clear of the stand, farmer, and each other')
+  check(peak >= 8, 'advertise 10 actually fills a longer road queue')
+  check(rush.state.stats.sold > 8, 'advertise 10 still completes sales from the road')
+
+  for (let i = 0; i < CUSTOMER_CAPS[CUSTOMER_CAPS.length - 1]; i++) {
+    const slot = customerSlot(i)
+    check(slot.z <= CUSTOMER_ROAD.maxZ && slot.z >= CUSTOMER_ROAD.minZ, `queue slot ${i} stays on the road`)
+    const standD = Math.hypot(slot.x - STAND_BODY.x, slot.z - STAND_BODY.z)
+    check(standD >= STAND_BODY.r + TUNE.customerRadius, `queue slot ${i} clears the stand`)
+  }
+}
+
+function maxEverything(sim: FarmSim): void {
+  for (const id of BASE_PLOT_IDS) {
+    sim.state.plots[id].unlocked = true
+    sim.state.plots[id].paid = PLOTS[id].cost
+  }
+  for (const id of UPGRADE_IDS) sim.state.upgrades[id] = maxLevel(id)
+  syncHelpers(sim.state)
+}
+
+function doubleTheFarmGate(): void {
+  const sim = new FarmSim()
+  check(!doubleFarmBlock(sim.state).ok, 'double farm starts locked')
+  check(!sim.doubleFarm(), 'a fresh farm cannot double')
+  maxEverything(sim)
+  sim.state.coins = 9999
+  check(!doubleFarmBlock(sim.state).ok && doubleFarmBlock(sim.state).reason.includes('10,000'), 'double farm still needs 10k')
+  sim.state.coins = 10000
+  check(doubleFarmBlock(sim.state).ok, 'double farm unlocks at max progress and 10k')
+  const cropsBefore = sim.state.crops.length
+  const animalsBefore = sim.state.animals.length
+  check(sim.doubleFarm(), 'double farm activates')
+  check(sim.state.coins === 0, 'double farm spends 10,000 coins')
+  check(sim.state.farmDoubled, 'farmDoubled is set')
+  check(sim.state.crops.length === cropsBefore * 2, 'a second set of crops appears')
+  check(sim.state.animals.length === animalsBefore * 2, 'a second set of animals appears')
+  check(sim.state.plots.home2.unlocked && sim.state.plots.pasture2.unlocked, 'north plots open with the expansion')
+  check(farmBounds(sim.state).maxZ === BOUNDS_DOUBLED.maxZ, 'bounds grow north')
+  check(BOUNDS_DOUBLED.maxZ > BOUNDS.maxZ, 'the doubled yard is larger')
+  sim.placePlayer(0, 18.4)
+  sim.tick(0.2, 0, 1)
+  check(sim.state.player.z <= BOUNDS_DOUBLED.maxZ + 0.001, 'the farmer can walk the north yard')
+  check(sim.state.player.z > BOUNDS.maxZ, 'the old fence no longer stops the doubled farm')
+
+  const saved = fromSave(toSave(sim.state))
+  check(saved.farmDoubled, 'doubled farm persists')
+  check(saved.crops.some((crop) => crop.id.endsWith('-n')), 'north crops persist')
+  check(saved.animals.some((animal) => animal.id.endsWith('-n')), 'north animals persist')
+
+  const legacy = toSave(new FarmSim().state) as { farmDoubled?: boolean; upgrades: Record<string, number> }
+  delete legacy.farmDoubled
+  delete legacy.upgrades.standStorage
+  delete legacy.upgrades.autoBank
+  delete legacy.upgrades.advertise
+  const migrated = fromSave(legacy)
+  check(!migrated.farmDoubled, 'old saves default farmDoubled to false')
+  check(migrated.upgrades.standStorage === 0 && migrated.upgrades.autoBank === 0 && migrated.upgrades.advertise === 0, 'old saves default the new upgrades')
+  check(standCap(migrated.upgrades) === 200, 'migrated stands use the new base capacity')
+
+  const reset = new FarmSim()
+  maxEverything(reset)
+  reset.state.coins = 10000
+  reset.doubleFarm()
+  const fresh = new FarmSim()
+  check(!fresh.state.farmDoubled && fresh.state.crops.length === cropsBefore, 'reset farm returns to the original yard')
 }
 
 function failNow(message: string): never {
@@ -718,8 +979,13 @@ animals()
 padsAndUpgrades()
 helpersWork()
 helpersWalkAroundTheCoop()
+helpersCommitAndUnload()
 collision()
 customersStayOffTheStandAndFarmer()
+standStorageScales()
+autoBankCreditsSales()
+advertiseThroughputAndClearance()
+doubleTheFarmGate()
 saving()
 dayOnTheFarm()
 

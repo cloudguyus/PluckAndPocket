@@ -4,6 +4,11 @@ import type { AnimalKind, CropKind, PlotId } from './types'
 
 export const BOUNDS = { minX: -5.45, maxX: 5.45, minZ: -4.05, maxZ: 7.5 }
 
+/** Doubled farm keeps the road and stand, and grows north to twice the yard area. */
+export const BOUNDS_DOUBLED = { minX: -5.45, maxX: 5.45, minZ: -4.05, maxZ: 19.05 }
+
+export const FARM_NORTH_SHIFT = 11.55
+
 export const PLAYER_SPAWN = { x: 0.15, z: -0.55 }
 
 export const STAND_POINT = { x: 0, z: -2.25 }
@@ -17,10 +22,18 @@ export const CUSTOMER_SPAWN_Z = -5.35
 export const CUSTOMER_ROAD = { minX: -5.9, maxX: 5.9, minZ: -6.2, maxZ: -4.78 }
 
 const CUSTOMER_SLOTS = [
-  { x: 0, z: -4.9 },
-  { x: -0.78, z: -5.22 },
-  { x: 0.78, z: -5.22 },
-  { x: 0, z: -5.72 },
+  { x: 0.0, z: -4.9 },
+  { x: -0.85, z: -5.3 },
+  { x: 0.85, z: -5.3 },
+  { x: -1.7, z: -5.3 },
+  { x: 1.7, z: -5.3 },
+  { x: -2.55, z: -5.3 },
+  { x: 2.55, z: -5.3 },
+  { x: 0.0, z: -5.94 },
+  { x: -0.85, z: -5.94 },
+  { x: 0.85, z: -5.94 },
+  { x: -1.7, z: -5.94 },
+  { x: 1.7, z: -5.94 },
 ] as const
 
 /** Queue slot on the road-facing side of the stand. Index 0 is the counter. */
@@ -28,6 +41,8 @@ export function customerSlot(index: number): { x: number; z: number } {
   const slot = CUSTOMER_SLOTS[Math.max(0, Math.min(CUSTOMER_SLOTS.length - 1, index))]
   return slot
 }
+
+export const CUSTOMER_SLOT_COUNT = CUSTOMER_SLOTS.length
 
 export const HELPER_HOMES = [
   { x: -0.85, z: -0.15 },
@@ -72,6 +87,14 @@ export const CROPS: readonly CropSpot[] = [
   { id: 'berry-3', kind: 'berry', plot: 'berries', x: -3.55, z: 3.1, growth: 0 },
 ]
 
+export const CROPS_NORTH: readonly CropSpot[] = CROPS.map((crop) => ({
+  ...crop,
+  id: `${crop.id}-n`,
+  plot: northPlot(crop.plot),
+  z: crop.z + FARM_NORTH_SHIFT,
+  growth: 0,
+}))
+
 export interface AnimalSpot {
   id: string
   kind: AnimalKind
@@ -88,7 +111,14 @@ export const ANIMALS: readonly AnimalSpot[] = [
   { id: 'cow-1', kind: 'cow', plot: 'pasture', x: 4.55, z: 6.75 },
 ]
 
-export const PADS: Record<Exclude<PlotId, 'home'>, { x: number; z: number }> = {
+export const ANIMALS_NORTH: readonly AnimalSpot[] = ANIMALS.map((animal) => ({
+  ...animal,
+  id: `${animal.id}-n`,
+  plot: northPlot(animal.plot),
+  z: animal.z + FARM_NORTH_SHIFT,
+}))
+
+export const PADS: Record<'corn' | 'coop' | 'flowers' | 'berries' | 'pasture', { x: number; z: number }> = {
   corn: { x: 3.4, z: 1.28 },
   coop: { x: 1.2, z: 3.35 },
   flowers: { x: -4.15, z: -0.45 },
@@ -96,12 +126,15 @@ export const PADS: Record<Exclude<PlotId, 'home'>, { x: number; z: number }> = {
   pasture: { x: 1.85, z: 5.85 },
 }
 
-export const FEEDERS: Record<'coop' | 'pasture', { x: number; z: number }> = {
+export const FEEDERS: Record<'coop' | 'pasture' | 'coop2' | 'pasture2', { x: number; z: number }> = {
   coop: { x: 2.5, z: 3.75 },
   pasture: { x: 3.5, z: 5.65 },
+  coop2: { x: 2.5, z: 3.75 + FARM_NORTH_SHIFT },
+  pasture2: { x: 3.5, z: 5.65 + FARM_NORTH_SHIFT },
 }
 
 export const COOP_BODY = { x: 4.25, z: 5.55, r: 0.75 }
+export const COOP_BODY_NORTH = { x: 4.25, z: 5.55 + FARM_NORTH_SHIFT, r: 0.75 }
 export const SCARECROW = { x: -2.85, z: 2.7, r: 0.34 }
 
 export interface Obstacle {
@@ -110,8 +143,43 @@ export interface Obstacle {
   r: number
 }
 
-export function obstaclesFor(unlocked: { coop: boolean }): Obstacle[] {
+export interface FarmBounds {
+  minX: number
+  maxX: number
+  minZ: number
+  maxZ: number
+}
+
+export function boundsOf(doubled: boolean): FarmBounds {
+  return doubled ? BOUNDS_DOUBLED : BOUNDS
+}
+
+export function cropsOf(doubled: boolean): readonly CropSpot[] {
+  return doubled ? [...CROPS, ...CROPS_NORTH] : CROPS
+}
+
+export function animalsOf(doubled: boolean): readonly AnimalSpot[] {
+  return doubled ? [...ANIMALS, ...ANIMALS_NORTH] : ANIMALS
+}
+
+export function obstaclesFor(unlocked: { coop: boolean; coop2?: boolean }): Obstacle[] {
   const list: Obstacle[] = [STAND_BODY, { x: BOARD.x, z: BOARD.z, r: BOARD.r }, SCARECROW]
   if (unlocked.coop) list.push(COOP_BODY)
+  if (unlocked.coop2) list.push(COOP_BODY_NORTH)
   return list
+}
+
+export function fenceRect(doubled: boolean): { minX: number; maxX: number; minZ: number; maxZ: number } {
+  const bounds = boundsOf(doubled)
+  return { minX: -5.7, maxX: 5.7, minZ: -4.2, maxZ: bounds.maxZ }
+}
+
+function northPlot(plot: PlotId): PlotId {
+  if (plot === 'home') return 'home2'
+  if (plot === 'corn') return 'corn2'
+  if (plot === 'coop') return 'coop2'
+  if (plot === 'flowers') return 'flowers2'
+  if (plot === 'berries') return 'berries2'
+  if (plot === 'pasture') return 'pasture2'
+  return plot
 }
