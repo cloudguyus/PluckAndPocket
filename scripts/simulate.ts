@@ -17,6 +17,7 @@ import {
   SELL_PRIORITY,
   STAND_CAPS,
   acceptsFeed,
+  basketValue,
   buyBlock,
   carryCap,
   customerCap,
@@ -24,12 +25,13 @@ import {
   harvestRadius,
   maxLevel,
   moveSpeed,
+  pickCustomerBasket,
   spawnInterval,
   standBadgeText,
   standCap,
   upgradeCosts,
 } from '../src/game/economy'
-import { BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, FEEDERS, PADS, STAND_BODY, STAND_POINT, customerSlot } from '../src/game/layout'
+import { BOARD, BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, FEEDERS, PADS, STAND_BODY, STAND_POINT, customerSlot } from '../src/game/layout'
 import {
   FarmSim,
   TUNE,
@@ -41,6 +43,7 @@ import {
   wealth,
   type CustomerState,
   type FarmState,
+  type SimEvent,
 } from '../src/game/sim'
 import { SAVE_KEY, type StorageLike, clearState, fromSave, loadState, toSave, writeState } from '../src/game/storage'
 import { BASE_PLOT_IDS, UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
@@ -211,13 +214,13 @@ function stockingAndSales(): void {
     const purse = coinValueSum(sim.state)
     sim.tick(0.05, 0, 0)
     if (sim.state.stand.egg < eggs) {
-      check(sim.state.stand.hay === hay, 'the customer buys the priciest good')
-      check(coinValueSum(sim.state) - purse === SELL.egg, 'spilled coins sum to the price')
+      check(hay === 4 && sim.state.stand.hay === 0, 'a mixed stand sells a full basket of hay and the egg')
+      check(coinValueSum(sim.state) - purse === SELL.egg + 4 * SELL.hay, 'spilled coins sum to the basket')
       soldEgg = true
     }
   }
   check(soldEgg, 'a customer reached the stand')
-  check(sim.state.stats.sold === 1, 'sale counted')
+  check(sim.state.stats.sold === 5, 'sale counted')
 
   sim.state.stand = { hay: 0, corn: 0, flower: 0, berry: 0, egg: 0, milk: 0 }
   sim.state.customers = []
@@ -707,11 +710,59 @@ function nearestRipe(state: FarmState): { x: number; z: number } | null {
 }
 
 function steer(x: number, z: number, tx: number, tz: number): { x: number; z: number } {
-  const dx = tx - x
-  const dz = tz - z
+  const aim = clearAim(x, z, tx, tz)
+  const dx = aim.x - x
+  const dz = aim.z - z
   const mag = Math.hypot(dx, dz)
   if (mag < 0.2) return { x: 0, z: 0 }
   return { x: dx / mag, z: dz / mag }
+}
+
+function clearAim(x: number, z: number, tx: number, tz: number): { x: number; z: number } {
+  const radius = BOARD.r + 0.4
+  const cx = BOARD.x
+  const cz = BOARD.z
+  let px = x
+  let pz = z
+  const here = Math.hypot(px - cx, pz - cz)
+  if (here < radius + 0.02) {
+    const nx = here < 1e-5 ? 1 : (px - cx) / here
+    const nz = here < 1e-5 ? 0 : (pz - cz) / here
+    px = cx + nx * (radius + 0.04)
+    pz = cz + nz * (radius + 0.04)
+  }
+  if (!hitsCircle(px, pz, tx, tz, cx, cz, radius)) return { x: tx, z: tz }
+  const left = tangentPoint(px, pz, cx, cz, radius, 1)
+  const right = tangentPoint(px, pz, cx, cz, radius, -1)
+  const leftScore = Math.hypot(left.x - px, left.z - pz) + Math.hypot(tx - left.x, tz - left.z)
+  const rightScore = Math.hypot(right.x - px, right.z - pz) + Math.hypot(tx - right.x, tz - right.z)
+  return leftScore <= rightScore ? left : right
+}
+
+function tangentPoint(
+  x: number,
+  z: number,
+  cx: number,
+  cz: number,
+  radius: number,
+  side: 1 | -1,
+): { x: number; z: number } {
+  const dx = x - cx
+  const dz = z - cz
+  const dist = Math.hypot(dx, dz) || radius + 0.05
+  const base = Math.atan2(dz, dx)
+  const offset = Math.acos(Math.min(1, radius / dist))
+  const angle = base + side * offset
+  return { x: cx + Math.cos(angle) * radius, z: cz + Math.sin(angle) * radius }
+}
+
+function hitsCircle(x: number, z: number, tx: number, tz: number, cx: number, cz: number, radius: number): boolean {
+  const dx = tx - x
+  const dz = tz - z
+  const len2 = dx * dx + dz * dz
+  if (len2 < 1e-6) return Math.hypot(x - cx, z - cz) < radius
+  const t = Math.max(0, Math.min(1, ((cx - x) * dx + (cz - z) * dz) / len2))
+  return Math.hypot(x + dx * t - cx, z + dz * t - cz) < radius
 }
 
 function considerBuy(sim: FarmSim): void {
@@ -1010,6 +1061,179 @@ function standStorageScales(): void {
   check(sim.state.player.carry[0] === 'corn' && sim.state.stand.hay === 1000, 'a 1000 stand refuses more goods')
 }
 
+function standOf(partial: Partial<Record<ItemId, number>>): Record<ItemId, number> {
+  return { hay: 0, corn: 0, flower: 0, berry: 0, egg: 0, milk: 0, ...partial }
+}
+
+function countBasket(basket: readonly ItemId[]): Record<ItemId, number> {
+  const counts = standOf({})
+  for (const item of basket) counts[item] += 1
+  return counts
+}
+
+function remainingAfter(stand: Record<ItemId, number>, basket: readonly ItemId[]): Record<ItemId, number> {
+  const left = standOf(stand)
+  for (const item of basket) left[item] -= 1
+  return left
+}
+
+function sameStand(a: Record<ItemId, number>, b: Record<ItemId, number>): boolean {
+  return (['hay', 'corn', 'flower', 'berry', 'egg', 'milk'] as const).every((id) => a[id] === b[id])
+}
+
+function checkoutAtCounter(sim: FarmSim): SimEvent[] {
+  sim.state.customers = [
+    { id: sim.state.nextId++, x: 0, z: -4.9, yaw: 0, phase: 'buy', wait: 0.01, moving: false, lane: 1 },
+  ]
+  sim.state.customerTimer = 30
+  sim.placePlayer(0, 6)
+  sim.drainEvents()
+  sim.tick(0.05, 0, 0)
+  return sim.drainEvents()
+}
+
+function customerBaskets(): void {
+  const hayOnly = standOf({ hay: 10 })
+  const hayBasket = pickCustomerBasket(hayOnly)
+  check(hayBasket.length === 5 && hayBasket.every((item) => item === 'hay'), 'a hay-only stand sells 5 hay')
+  check(sameStand(remainingAfter(hayOnly, hayBasket), standOf({ hay: 5 })), '5 hay stay after a full hay basket')
+
+  const shortHay = standOf({ hay: 3 })
+  const shortBasket = pickCustomerBasket(shortHay)
+  check(shortBasket.length === 3 && shortBasket.every((item) => item === 'hay'), 'short hay stock sells every remaining hay')
+  check(sameStand(remainingAfter(shortHay, shortBasket), standOf({})), 'short hay stock leaves the stand empty')
+
+  const two = standOf({ hay: 4, corn: 4 })
+  const twoBasket = pickCustomerBasket(two)
+  const twoCounts = countBasket(twoBasket)
+  check(twoBasket.length === 5, 'two stocked products fill a basket of 5')
+  check(twoCounts.hay >= 1 && twoCounts.corn >= 1, 'two stocked products each sell at least one')
+  check(twoCounts.hay + twoCounts.corn === 5, 'the two-product basket is only hay and corn')
+
+  const twoShort = standOf({ hay: 2, corn: 1 })
+  const twoShortBasket = pickCustomerBasket(twoShort)
+  check(twoShortBasket.length === 3, 'two thin stocks sell every remaining item')
+  check(sameStand(remainingAfter(twoShort, twoShortBasket), standOf({})), 'two thin stocks empty the stand')
+
+  const three = standOf({ hay: 3, corn: 3, flower: 3 })
+  const threeBasket = pickCustomerBasket(three)
+  const threeCounts = countBasket(threeBasket)
+  check(threeBasket.length === 5, 'three stocked products fill a basket of 5')
+  check(threeCounts.hay >= 1 && threeCounts.corn >= 1 && threeCounts.flower >= 1, 'three stocked products each sell at least one')
+
+  const threeShort = standOf({ hay: 1, corn: 1, flower: 2 })
+  const threeShortBasket = pickCustomerBasket(threeShort)
+  check(threeShortBasket.length === 4, 'three thin stocks sell every remaining item')
+  check(sameStand(remainingAfter(threeShort, threeShortBasket), standOf({})), 'three thin stocks empty the stand')
+
+  const four = standOf({ hay: 2, corn: 2, flower: 2, berry: 2 })
+  const fourBasket = pickCustomerBasket(four)
+  const fourCounts = countBasket(fourBasket)
+  check(fourBasket.length === 5, 'four stocked products fill a basket of 5')
+  check(
+    fourCounts.hay >= 1 && fourCounts.corn >= 1 && fourCounts.flower >= 1 && fourCounts.berry >= 1,
+    'four stocked products each sell at least one',
+  )
+
+  const fourShort = standOf({ hay: 1, corn: 1, flower: 1, berry: 1 })
+  const fourShortBasket = pickCustomerBasket(fourShort)
+  check(fourShortBasket.length === 4, 'four single items sell as a basket of 4')
+  check(sameStand(remainingAfter(fourShort, fourShortBasket), standOf({})), 'four single items empty the stand')
+
+  const five = standOf({ hay: 2, corn: 2, flower: 2, berry: 2, egg: 2 })
+  const fiveBasket = pickCustomerBasket(five)
+  const fiveCounts = countBasket(fiveBasket)
+  check(fiveBasket.length === 5, 'five stocked products sell 1 of each')
+  check(
+    fiveCounts.hay === 1 && fiveCounts.corn === 1 && fiveCounts.flower === 1 && fiveCounts.berry === 1 && fiveCounts.egg === 1,
+    'five stocked products do not fill past one of each',
+  )
+  check(sameStand(remainingAfter(five, fiveBasket), standOf({ hay: 1, corn: 1, flower: 1, berry: 1, egg: 1 })), 'five stocked products leave the extras')
+
+  const six = standOf({ hay: 2, corn: 2, flower: 2, berry: 2, egg: 2, milk: 2 })
+  const sixBasket = pickCustomerBasket(six)
+  const sixCounts = countBasket(sixBasket)
+  check(sixBasket.length === 6, 'all 6 products sell 1 of each')
+  check(
+    sixCounts.hay === 1 &&
+      sixCounts.corn === 1 &&
+      sixCounts.flower === 1 &&
+      sixCounts.berry === 1 &&
+      sixCounts.egg === 1 &&
+      sixCounts.milk === 1,
+    'a six-product basket is one of every good',
+  )
+
+  const spillCases: { stand: Record<ItemId, number>; sold: number; label: string }[] = [
+    { stand: standOf({ hay: 10 }), sold: 5, label: 'hay-only spill checkout' },
+    { stand: standOf({ hay: 3 }), sold: 3, label: 'short hay spill checkout' },
+    { stand: standOf({ hay: 4, corn: 4 }), sold: 5, label: 'two-product spill checkout' },
+    { stand: standOf({ hay: 2, corn: 1 }), sold: 3, label: 'thin two-product spill checkout' },
+    { stand: standOf({ hay: 3, corn: 3, flower: 3 }), sold: 5, label: 'three-product spill checkout' },
+    { stand: standOf({ hay: 1, corn: 1, flower: 2 }), sold: 4, label: 'thin three-product spill checkout' },
+    { stand: standOf({ hay: 2, corn: 2, flower: 2, berry: 2 }), sold: 5, label: 'four-product spill checkout' },
+    { stand: standOf({ hay: 1, corn: 1, flower: 1, berry: 1 }), sold: 4, label: 'thin four-product spill checkout' },
+    { stand: standOf({ hay: 2, corn: 2, flower: 2, berry: 2, egg: 2 }), sold: 5, label: 'five-product spill checkout' },
+    { stand: standOf({ hay: 2, corn: 2, flower: 2, berry: 2, egg: 2, milk: 2 }), sold: 6, label: 'six-product spill checkout' },
+  ]
+  for (const entry of spillCases) {
+    const sim = new FarmSim()
+    sim.state.stand = standOf(entry.stand)
+    const basket = pickCustomerBasket(entry.stand)
+    const value = basketValue(basket)
+    const coinsBefore = sim.state.coinsWorld.length
+    const pileBefore = coinValueSum(sim.state)
+    const soldBefore = sim.state.stats.sold
+    const events = checkoutAtCounter(sim)
+    const buys = events.filter((event) => event.type === 'buy')
+    const banks = events.filter((event) => event.type === 'bank')
+    check(sim.state.stats.sold === soldBefore + entry.sold, `${entry.label} counts every basket item`)
+    check(sameStand(sim.state.stand, remainingAfter(entry.stand, basket)), `${entry.label} removes the basket from the stand`)
+    check(buys.length === 1, `${entry.label} emits one buy event`)
+    check(buys[0]?.type === 'buy' && buys[0].value === value, `${entry.label} buy event carries the basket total`)
+    check(banks.length === 0, `${entry.label} does not auto-bank`)
+    check(coinValueSum(sim.state) - pileBefore === value, `${entry.label} spills the exact basket sum`)
+    check(sim.state.coinsWorld.length - coinsBefore <= 8, `${entry.label} keeps the coin drop compact`)
+    check(sim.state.coinsWorld.length - coinsBefore >= 1, `${entry.label} still drops coins`)
+  }
+
+  const bankSim = new FarmSim()
+  bankSim.state.coins = 400
+  check(bankSim.buy('autoBank'), 'basket auto-bank buys')
+  bankSim.state.coinsWorld = []
+  const bankStand = standOf({ hay: 2, corn: 2, flower: 2, berry: 2, egg: 2, milk: 2 })
+  bankSim.state.stand = standOf(bankStand)
+  const bankBasket = pickCustomerBasket(bankStand)
+  const bankValue = basketValue(bankBasket)
+  const purse = bankSim.state.coins
+  const soldBeforeBank = bankSim.state.stats.sold
+  const bankEvents = checkoutAtCounter(bankSim)
+  const bankBuys = bankEvents.filter((event) => event.type === 'buy')
+  const bankPays = bankEvents.filter((event) => event.type === 'bank')
+  check(bankSim.state.stats.sold === soldBeforeBank + 6, 'auto-bank counts all 6 basket items')
+  check(bankBuys.length === 1, 'auto-bank checkout emits one buy event')
+  check(bankPays.length === 1, 'auto-bank checkout emits one bank event')
+  check(bankPays[0]?.type === 'bank' && bankPays[0].value === bankValue, 'auto-bank credits the exact basket sum')
+  check(bankSim.state.coins === purse + bankValue, 'auto-bank purse rises by the basket total')
+  check(coinValueSum(bankSim.state) === 0, 'auto-bank basket checkout spills no coins')
+  check(sameStand(bankSim.state.stand, remainingAfter(bankStand, bankBasket)), 'auto-bank checkout removes the six-item basket')
+
+  const bankFill = new FarmSim()
+  bankFill.state.coins = 400
+  check(bankFill.buy('autoBank'), 'fill auto-bank buys')
+  bankFill.state.coinsWorld = []
+  const fillStand = standOf({ hay: 10 })
+  bankFill.state.stand = standOf(fillStand)
+  const fillValue = 5 * SELL.hay
+  const fillPurse = bankFill.state.coins
+  const fillEvents = checkoutAtCounter(bankFill)
+  check(bankFill.state.stats.sold === 5, 'auto-bank hay basket counts 5 sales')
+  check(bankFill.state.stand.hay === 5, 'auto-bank hay basket leaves 5 hay')
+  check(bankFill.state.coins === fillPurse + fillValue, 'auto-bank hay basket credits 5 hay')
+  check(fillEvents.filter((event) => event.type === 'buy').length === 1, 'auto-bank hay basket is one buy event')
+  check(fillEvents.filter((event) => event.type === 'bank').length === 1, 'auto-bank hay basket is one bank event')
+}
+
 function autoBankCreditsSales(): void {
   const sim = new FarmSim()
   sim.state.coins = 400
@@ -1026,6 +1250,7 @@ function autoBankCreditsSales(): void {
   }
   check(sold, 'auto-bank still lets a customer buy')
   check(sim.state.coins >= bank + SELL.egg, 'auto-bank credits the sale to the purse')
+  check(sim.state.stats.sold === 1, 'auto-bank single leftover egg counts as 1 sale')
   check(coinValueSum(sim.state) === 0, 'auto-bank does not spill sale coins on the ground')
 
   sim.state.coinsWorld.push({
@@ -1160,6 +1385,7 @@ freshFarm()
 growth()
 harvesting()
 stockingAndSales()
+customerBaskets()
 animals()
 padsAndUpgrades()
 helpersWork()

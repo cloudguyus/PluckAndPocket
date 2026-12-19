@@ -11,7 +11,7 @@ Rendering is [Three.js](https://threejs.org/) (MIT). The farmer, crops, animals,
 - Drag anywhere. A thumbstick appears under your finger. WASD and the arrow keys do the same thing on a desktop.
 - Walk onto ripe crops. They pop into the stack on the farmer's back. Pockets start at 5.
 - Walk up to the farm stand. The stack stocks itself, one good at a time.
-- Customers walk up, buy the priciest thing on the stand, and spill coins. Four loose coins also sit in the yard. They stay put until you walk, then they arc into your pocket.
+- Customers walk up, buy a basket from the stand, and spill coins. Four loose coins also sit in the yard. They stay put until you walk, then they arc into your pocket.
 - Glowing pads sit in the yard. Stand on one and it drinks coins until that plot opens. Progress is kept if you step off.
 - Chickens eat one hay or one corn, then lay an egg you can pick up. Cows eat two hay, then give milk.
 - Upgrades, from the button, spend coins on pockets, boots, quicker hands, a longer reach, farmhands, helper hustle, and a cashier.
@@ -58,7 +58,7 @@ Pads take 20 coins a second while you stand on them, and they never charge past 
 | Auto-Bank | 1 | Stand sales bank themselves and leftover stand coins are swept in | 280 |
 | Advertise | 10 | Customers every 2.05s down to 0.54s. Shopper cap 2 up to 12 | 45 … 1,200 |
 
-Hustle can be bought only after the first farmhand. Each farmhand carries 8 goods and walks at 2.45 times the hustle multiplier. Customers buy the highest-priced good on the stand and stay on the road in front of the stand.
+Hustle can be bought only after the first farmhand. Each farmhand carries 8 goods and walks at 2.45 times the hustle multiplier. Customers stay on the road in front of the stand. Each shopper takes 1 of every product type currently stocked. When fewer than 5 types are on the stand, the basket fills from remaining stock until it holds 5 items, or until the stand is empty. The whole basket pays out as one sale.
 
 **Double the Farm** unlocks only after every base plot and pen is open, every upgrade is maxed, and the bank holds 10,000 coins. It costs 10,000 coins, doubles the yard to the north, and opens a matching hay field, corn patch, flower garden, berry row, chicken coop, and cow pasture. Farmhands work the new plots too. Reset Farm restores the original yard.
 
