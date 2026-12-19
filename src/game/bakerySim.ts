@@ -19,7 +19,6 @@ import {
   pickBakeRecipe,
   rawUnlocked,
   takeIngredients,
-  topBaked,
   truckCooldown,
   truckOrderSlots,
   type BakeryUpgradeLevels,
@@ -270,7 +269,8 @@ export function startBake(state: FarmState, recipe: RecipeId, events: SimEvent[]
   if (!state.bakery.unlocked || !state.bakery.recipes[recipe]) return false
   if (state.bakery.oven.recipe || state.bakery.oven.ready > 0) return false
   const batch = batchSize(state.bakery.upgrades)
-  if (displayCount(state.bakery.display) + batch > displayCap(state.bakery.upgrades)) return false
+  const truckWants = (truckBakeNeed(state)[recipe] ?? 0) > 0
+  if (!truckWants && displayCount(state.bakery.display) + batch > displayCap(state.bakery.upgrades)) return false
   if (!takeIngredients(state.stand, recipe)) return false
   const duration = ovenSeconds(state.bakery.upgrades)
   state.bakery.oven = { recipe, remaining: duration, duration, ready: 0 }
@@ -289,6 +289,17 @@ export function tryStartBakeFromStand(state: FarmState, events: SimEvent[]): boo
   )
   if (!recipe) return false
   return startBake(state, recipe, events)
+}
+
+/** Baked goods the active truck still needs, before subtracting case or oven stock. */
+export function truckRemainingNeed(state: FarmState): Partial<Record<RecipeId, number>> {
+  const need: Partial<Record<RecipeId, number>> = {}
+  if (state.truck.phase !== 'parked' && state.truck.phase !== 'arriving') return need
+  for (const line of state.truck.order) {
+    if (line.kind !== 'baked' || !isRecipeId(line.id)) continue
+    need[line.id] = (need[line.id] ?? 0) + Math.max(0, line.need - line.got)
+  }
+  return need
 }
 
 /** Remaining baked goods the active truck still needs after case, oven, and baker stock. */
@@ -320,8 +331,17 @@ export function sellBakedToCustomer(state: FarmState, events: SimEvent[], x: num
   void events
   void x
   void z
-  const baked = topBaked(state.bakery.display)
-  if (!baked || !state.bakery.unlocked) return null
+  if (!state.bakery.unlocked) return null
+  const reserved = truckRemainingNeed(state)
+  let baked: RecipeId | null = null
+  for (let i = RECIPE_IDS.length - 1; i >= 0; i--) {
+    const id = RECIPE_IDS[i]
+    const stock = state.bakery.display[id] ?? 0
+    if (stock <= (reserved[id] ?? 0)) continue
+    baked = id
+    break
+  }
+  if (!baked) return null
   state.bakery.display[baked] -= 1
   const value = RECIPES[baked].sell
   state.stats.sold += 1
@@ -350,8 +370,7 @@ function stockReadyGoods(state: FarmState, events: SimEvent[]): void {
     const waiting = state.bakers.some((baker) => baker.job.kind === 'waitOven' || baker.job.kind === 'stockDisplay')
     if (waiting) return
   }
-  const cap = displayCap(state.bakery.upgrades)
-  while (oven.ready > 0 && displayCount(state.bakery.display) < cap) {
+  while (oven.ready > 0 && canStockDisplay(state, oven.recipe)) {
     state.bakery.display[oven.recipe] += 1
     oven.ready -= 1
     events.push({ type: 'stockBake', recipe: oven.recipe })
@@ -410,7 +429,10 @@ function refreshBakerJob(state: FarmState, baker: BakerState): void {
 
 function bakerJobValid(state: FarmState, baker: BakerState): boolean {
   const job = baker.job
-  if (job.kind === 'stockDisplay') return baker.baked.length > 0 && displayCount(state.bakery.display) < displayCap(state.bakery.upgrades)
+  if (job.kind === 'stockDisplay') {
+    const recipe = baker.baked[0]
+    return Boolean(recipe) && canStockDisplay(state, recipe)
+  }
   if (job.kind === 'loadTruck') return state.truck.phase === 'parked' && truckNeedsLoad(state)
   if (job.kind === 'waitOven') return Boolean(state.bakery.oven.recipe) || state.bakery.oven.ready > 0
   if (job.kind === 'fetchBake' && job.recipe) {
@@ -515,7 +537,8 @@ function startBakeFromBaker(state: FarmState, baker: BakerState, recipe: RecipeI
   if (!bakerHasIngredients(baker, recipe)) return false
   if (state.bakery.oven.recipe || state.bakery.oven.ready > 0) return false
   const batch = batchSize(state.bakery.upgrades)
-  if (displayCount(state.bakery.display) + baker.baked.length + batch > displayCap(state.bakery.upgrades)) return false
+  const truckWants = (truckBakeNeed(state)[recipe] ?? 0) > 0
+  if (!truckWants && displayCount(state.bakery.display) + baker.baked.length + batch > displayCap(state.bakery.upgrades)) return false
   for (const item of ingredientList(recipe)) {
     const index = baker.carry.lastIndexOf(item)
     if (index < 0) return false
@@ -545,14 +568,19 @@ function collectOvenGoods(state: FarmState, baker: BakerState, events: SimEvent[
 }
 
 function stockBakerDisplay(state: FarmState, baker: BakerState, events: SimEvent[]): void {
-  const cap = displayCap(state.bakery.upgrades)
-  while (baker.baked.length > 0 && displayCount(state.bakery.display) < cap) {
-    const recipe = baker.baked.pop()
-    if (!recipe) break
+  while (baker.baked.length > 0) {
+    const recipe = baker.baked[baker.baked.length - 1]
+    if (!recipe || !canStockDisplay(state, recipe)) break
+    baker.baked.pop()
     state.bakery.display[recipe] += 1
     events.push({ type: 'stockBake', recipe })
   }
   baker.cooldown = 0.1
+}
+
+function canStockDisplay(state: FarmState, recipe: RecipeId): boolean {
+  if (displayCount(state.bakery.display) < displayCap(state.bakery.upgrades)) return true
+  return (state.bakery.display[recipe] ?? 0) < (truckRemainingNeed(state)[recipe] ?? 0)
 }
 
 function loadOneTruckItem(state: FarmState, events: SimEvent[]): boolean {
@@ -574,6 +602,18 @@ function loadOneTruckItem(state: FarmState, events: SimEvent[]): boolean {
       events.push({ type: 'truckLoad', id: line.id })
       return true
     }
+    if (line.kind === 'baked' && isRecipeId(line.id) && state.bakery.oven.recipe === line.id && state.bakery.oven.ready > 0) {
+      state.bakery.oven.ready -= 1
+      if (state.bakery.oven.ready <= 0) {
+        state.bakery.oven.recipe = null
+        state.bakery.oven.remaining = 0
+        state.bakery.oven.duration = 0
+      }
+      line.got += 1
+      truck.loadedValue += RECIPES[line.id].sell
+      events.push({ type: 'truckLoad', id: line.id })
+      return true
+    }
   }
   return false
 }
@@ -582,7 +622,10 @@ function truckNeedsLoad(state: FarmState): boolean {
   return state.truck.order.some((line) => {
     if (line.got >= line.need) return false
     if (line.kind === 'raw' && isItemId(line.id)) return (state.stand[line.id] ?? 0) > 0
-    if (line.kind === 'baked' && isRecipeId(line.id)) return (state.bakery.display[line.id] ?? 0) > 0
+    if (line.kind === 'baked' && isRecipeId(line.id)) {
+      if ((state.bakery.display[line.id] ?? 0) > 0) return true
+      return state.bakery.oven.recipe === line.id && state.bakery.oven.ready > 0
+    }
     return false
   })
 }

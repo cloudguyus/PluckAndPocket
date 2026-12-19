@@ -15,7 +15,7 @@ import {
   recipeRawValue,
   truckMaxLevel,
 } from '../src/game/bakery'
-import { orderFilled, truckBakeNeed } from '../src/game/bakerySim'
+import { orderFilled, truckBakeNeed, truckRemainingNeed } from '../src/game/bakerySim'
 import {
   ADVERTISE_SPAWN,
   BOOT_SPEEDS,
@@ -1998,6 +1998,58 @@ function truckPrioritizedBaking(): void {
   check(loaded, 'the truck loads the cornbread the bakery baked for it')
 }
 
+function truckOrdersSurviveCustomersAndFullCase(): void {
+  const sim = act3ReadyFarm()
+  check(sim.buyBakery() && sim.buyDock(), 'full-case truck test opens bakery and dock')
+  check(sim.buyBakeryUpgrade('bakers'), 'full-case truck test hires a baker')
+  for (const id of RECIPE_IDS) sim.state.bakery.recipes[id] = true
+  sim.state.bakery.display = { cornbread: 0, berryTart: 0, sweetCustard: 0, countryPie: 0, harvestFeast: displayCap(sim.state.bakery.upgrades) }
+  check(sim.state.bakery.display.harvestFeast === 10, 'the display case starts full of Harvest Feasts')
+  sim.state.stand = standOf({ hay: 24, corn: 16, flower: 8, berry: 16, egg: 12, milk: 8 })
+  sim.state.truck.phase = 'parked'
+  sim.state.truck.timer = 40
+  sim.state.truck.expressLeft = 24
+  sim.state.truck.order = [{ kind: 'baked', id: 'berryTart', need: 2, got: 0 }]
+  sim.state.truck.loadedValue = 0
+  sim.state.customerTimer = 0
+  sim.state.customers = []
+  sim.placePlayer(0.2, 0.4)
+
+  sim.state.bakery.display.berryTart = 2
+  const reserved = truckRemainingNeed(sim.state)
+  check((reserved.berryTart ?? 0) === 2, 'a parked truck reserves the Berry Tarts it still needs')
+  sim.state.customers = [{ id: 77, x: 0, z: -4.9, yaw: 0, phase: 'buy', wait: 0.01, moving: false, lane: 1 }]
+  sim.tick(0.05, 0, 0)
+  check(sim.state.bakery.display.berryTart === 2, 'a walk-up customer does not buy Berry Tarts reserved for the truck')
+  check(sim.state.bakery.display.harvestFeast === 9, 'the customer can still buy surplus Harvest Feast from the full case')
+
+  sim.state.bakery.display.berryTart = 0
+  sim.state.bakery.display.harvestFeast = displayCap(sim.state.bakery.upgrades)
+  sim.state.customers = []
+  sim.state.customerTimer = 0
+  let bakedTart = false
+  let loaded = false
+  let sniped = false
+  for (let i = 0; i < 40 * 60; i++) {
+    if (sim.state.stand.berry < 4) sim.state.stand.berry = 12
+    if (sim.state.stand.egg < 2) sim.state.stand.egg = 8
+    if (sim.state.stand.hay < 4) sim.state.stand.hay = 16
+    sim.state.truck.timer = Math.max(sim.state.truck.timer, 8)
+    sim.tick(1 / 60, 0, 0)
+    if (sim.state.bakery.oven.recipe === 'berryTart' || sim.state.bakery.display.berryTart > 0) bakedTart = true
+    const line = sim.state.truck.order[0]
+    if (line && line.got > 0 && sim.state.bakery.display.berryTart + line.got < 1) sniped = true
+    if (line && line.got >= line.need) {
+      loaded = true
+      break
+    }
+    if (sim.state.truck.phase !== 'parked' && sim.state.truck.phase !== 'arriving') break
+  }
+  check(bakedTart, 'the bakery bakes Berry Tart for the truck even when the case is full of Harvest Feasts')
+  check(!sniped, 'customers do not empty the reserved Berry Tart stock before the truck loads')
+  check(loaded, 'the parked truck loads the reserved Berry Tarts cleanly')
+}
+
 function bakersDoNotHoardIngredients(): void {
   const sim = act3ReadyFarm()
   check(sim.buyBakery(), 'hoard test buys the bakery')
@@ -2106,6 +2158,7 @@ bakersWorkAndStayClear()
 deliveryTruckLifecycle()
 act3SaveMigration()
 truckPrioritizedBaking()
+truckOrdersSurviveCustomersAndFullCase()
 bakersDoNotHoardIngredients()
 act3PlaythroughHasNoDeadlock()
 saving()

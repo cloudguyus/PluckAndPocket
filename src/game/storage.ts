@@ -12,7 +12,7 @@ import {
   type BakeryUpgradeLevels,
   type TruckUpgradeLevels,
 } from './bakery'
-import { freshBakery, freshDock, freshTruck, syncBakers, type BakerState, type TruckLine } from './bakerySim'
+import { freshBakery, freshDock, freshTruck, syncBakers, truckRemainingNeed, type BakerState, type TruckLine } from './bakerySim'
 import {
   HELPER_CARRY,
   PLOTS,
@@ -513,8 +513,9 @@ function readTruckUpgrades(value: unknown): TruckUpgradeLevels {
 function clampDisplay(state: FarmState): void {
   let sum = displayCount(state.bakery.display)
   const cap = displayCap(state.bakery.upgrades)
+  const reserved = truckRemainingNeed(state)
   for (const id of [...RECIPE_IDS].reverse()) {
-    while (sum > cap && state.bakery.display[id] > 0) {
+    while (sum > cap && state.bakery.display[id] > (reserved[id] ?? 0)) {
       state.bakery.display[id] -= 1
       sum -= 1
     }

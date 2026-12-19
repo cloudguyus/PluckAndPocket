@@ -322,13 +322,13 @@ export function pickBakeRecipe(
   batch: number,
   needed: Partial<Record<RecipeId, number>> = {},
 ): RecipeId | null {
-  if (displayCount(display) + batch > cap) return null
   for (let i = RECIPE_IDS.length - 1; i >= 0; i--) {
     const id = RECIPE_IDS[i]
     if (!recipes[id] || (needed[id] ?? 0) <= 0) continue
     if (!hasIngredients(stand, id)) continue
     return id
   }
+  if (displayCount(display) + batch > cap) return null
   for (let i = RECIPE_IDS.length - 1; i >= 0; i--) {
     const id = RECIPE_IDS[i]
     if (!recipes[id]) continue
