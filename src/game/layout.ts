@@ -50,22 +50,22 @@ export const HELPER_HOMES = [
   { x: 0.2, z: 0.6 },
 ] as const
 
-/** Bakery sits east of the stand, clear of the corn rows and the road queue. */
-export const BAKERY_BODY = { x: 3.62, z: -2.28, r: 0.82 }
-export const BAKERY_POINT = { x: 3.62, z: -1.28 }
-export const BAKERY_PAD = { x: 2.55, z: -1.55 }
-export const DISPLAY_POINT = { x: 3.62, z: -3.18 }
+/** Bakery sits east of the stand, with a walk-up aisle and a buy pad inland of the building. */
+export const BAKERY_BODY = { x: 4.05, z: -1.9, r: 0.82 }
+export const BAKERY_POINT = { x: 4.05, z: -0.62 }
+export const BAKERY_PAD = { x: 1.5, z: -0.65 }
+export const DISPLAY_POINT = { x: 4.05, z: -3.3 }
 export const BAKER_HOMES = [
-  { x: 2.35, z: -1.15 },
-  { x: 4.55, z: -1.2 },
-  { x: 2.55, z: -2.55 },
+  { x: 2.5, z: -1.0 },
+  { x: 4.8, z: -0.75 },
+  { x: 2.7, z: -2.7 },
 ] as const
 
 /** Loading dock sits west of the stand, off the customer queue and the flower beds. */
-export const DOCK_BODY = { x: -4.55, z: -3.42, r: 0.62 }
-export const DOCK_POINT = { x: -4.55, z: -2.55 }
-export const DOCK_PAD = { x: -3.45, z: -2.55 }
-export const TRUCK_PARK = { x: -4.85, z: -5.38 }
+export const DOCK_BODY = { x: -4.72, z: -3.32, r: 0.62 }
+export const DOCK_POINT = { x: -4.72, z: -2.16 }
+export const DOCK_PAD = { x: -2.62, z: -3.12 }
+export const TRUCK_PARK = { x: -4.72, z: -5.38 }
 export const TRUCK_ENTER = { x: -6.55, z: -5.38 }
 export const TRUCK_EXIT = { x: 6.55, z: -5.38 }
 export const TRUCK_BODY = { x: TRUCK_PARK.x, z: TRUCK_PARK.z, r: 0.92 }
@@ -142,13 +142,13 @@ export const PADS: Record<Exclude<PlotId, 'home'>, { x: number; z: number }> = {
   corn: { x: 3.4, z: 1.28 },
   coop: { x: 1.2, z: 3.35 },
   flowers: { x: -4.15, z: -0.45 },
-  berries: { x: -4.2, z: 2.4 },
+  berries: { x: -4.7, z: 2.4 },
   pasture: { x: 1.85, z: 5.85 },
   home2: { x: -0.95, z: 1.45 + FARM_NORTH_SHIFT },
   corn2: { x: 3.4, z: 1.28 + FARM_NORTH_SHIFT },
   coop2: { x: 1.2, z: 3.35 + FARM_NORTH_SHIFT },
   flowers2: { x: -4.15, z: -0.45 + FARM_NORTH_SHIFT },
-  berries2: { x: -4.2, z: 2.4 + FARM_NORTH_SHIFT },
+  berries2: { x: -4.7, z: 2.4 + FARM_NORTH_SHIFT },
   pasture2: { x: 1.85, z: 5.85 + FARM_NORTH_SHIFT },
 }
 

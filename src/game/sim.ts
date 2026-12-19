@@ -350,6 +350,7 @@ export class FarmSim {
     this.state = state ?? freshState()
     ensureFarmLayout(this.state)
     maybeOpenAct3(this.state, this.events)
+    unstickFarmActors(this.state)
   }
 
   placePlayer(x: number, z: number): void {
@@ -563,6 +564,7 @@ export function unlockBakery(state: FarmState, events: SimEvent[]): void {
   state.bakery.paid = BAKERY_COST
   state.bakery.recipes.cornbread = true
   syncBakers(state)
+  unstickFarmActors(state)
   events.push({ type: 'bakery' })
 }
 
@@ -570,6 +572,7 @@ export function unlockDock(state: FarmState, events: SimEvent[]): void {
   state.dock.unlocked = true
   state.dock.paid = DOCK_COST
   state.truck = freshTruck()
+  unstickFarmActors(state)
   events.push({ type: 'dock' })
 }
 
@@ -1488,6 +1491,7 @@ function payPads(state: FarmState, events: SimEvent[], dt: number): void {
   if (plot.paid >= cost && !plot.unlocked) {
     plot.unlocked = true
     plot.paid = cost
+    unstickFarmActors(state)
     events.push({ type: 'unlock', plot: best, x: PADS[best].x, z: PADS[best].z })
     maybeOpenAct3(state, events)
   }
@@ -1794,6 +1798,68 @@ function blocks(state: FarmState): Obstacle[] {
   return bakeryBlocks(state)
 }
 
+const PUSH_CLEARANCE = 0.05
+const PUSH_PASSES = 8
+
+/** Push an overlapping body radially clear of every obstacle, then clamp to the yard. */
+export function pushOutOfObstacles(
+  x: number,
+  z: number,
+  radius: number,
+  obstacles: readonly Obstacle[],
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+): { x: number; z: number } {
+  let px = x
+  let pz = z
+  for (let pass = 0; pass < PUSH_PASSES; pass++) {
+    let pushed = false
+    for (const obstacle of obstacles) {
+      let dx = px - obstacle.x
+      let dz = pz - obstacle.z
+      let dist = Math.hypot(dx, dz)
+      const minDist = radius + obstacle.r + PUSH_CLEARANCE
+      if (dist >= minDist) continue
+      if (dist < 1e-8) {
+        dx = -obstacle.x
+        dz = -obstacle.z
+        dist = Math.hypot(dx, dz)
+        if (dist < 1e-8) {
+          dx = 1
+          dz = 0
+          dist = 1
+        }
+      }
+      px = obstacle.x + (dx / dist) * minDist
+      pz = obstacle.z + (dz / dist) * minDist
+      pushed = true
+    }
+    px = clamp(px, bounds.minX, bounds.maxX)
+    pz = clamp(pz, bounds.minZ, bounds.maxZ)
+    if (!pushed) break
+  }
+  return { x: px, z: pz }
+}
+
+/** Free the farmer, farmhands, and bakers if a spawned building covers them. */
+export function unstickFarmActors(state: FarmState): void {
+  const obstacles = blocks(state)
+  const bounds = farmBounds(state)
+  const player = pushOutOfObstacles(state.player.x, state.player.z, TUNE.playerRadius, obstacles, bounds)
+  state.player.x = player.x
+  state.player.z = player.z
+  const helperRadius = TUNE.playerRadius * 0.9
+  for (const helper of state.helpers) {
+    const next = pushOutOfObstacles(helper.x, helper.z, helperRadius, obstacles, bounds)
+    helper.x = next.x
+    helper.z = next.z
+  }
+  for (const baker of state.bakers) {
+    const next = pushOutOfObstacles(baker.x, baker.z, helperRadius, obstacles, bounds)
+    baker.x = next.x
+    baker.z = next.z
+  }
+}
+
 /** Axis slide. A step straight into a circle stops, so the farmer does not wobble. */
 export function slide(
   x: number,
@@ -1804,14 +1870,25 @@ export function slide(
   obstacles: readonly Obstacle[],
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
 ): { x: number; z: number } {
-  const nx = clamp(x + dx, bounds.minX, bounds.maxX)
-  const nz = clamp(z + dz, bounds.minZ, bounds.maxZ)
+  let sx = x
+  let sz = z
+  if (hits(sx, sz, radius, obstacles)) {
+    const freed = pushOutOfObstacles(sx, sz, radius, obstacles, bounds)
+    sx = freed.x
+    sz = freed.z
+  }
+  const nx = clamp(sx + dx, bounds.minX, bounds.maxX)
+  const nz = clamp(sz + dz, bounds.minZ, bounds.maxZ)
   if (!hits(nx, nz, radius, obstacles)) return { x: nx, z: nz }
-  const xOnly = clamp(x + dx, bounds.minX, bounds.maxX)
-  if (!hits(xOnly, z, radius, obstacles)) return { x: xOnly, z }
-  const zOnly = clamp(z + dz, bounds.minZ, bounds.maxZ)
-  if (!hits(x, zOnly, radius, obstacles)) return { x, z: zOnly }
-  return { x, z }
+  const xOnly = clamp(sx + dx, bounds.minX, bounds.maxX)
+  if (!hits(xOnly, sz, radius, obstacles)) return { x: xOnly, z: sz }
+  const zOnly = clamp(sz + dz, bounds.minZ, bounds.maxZ)
+  if (!hits(sx, zOnly, radius, obstacles)) return { x: sx, z: zOnly }
+  if (hits(sx, sz, radius, obstacles)) {
+    const escaped = escapeOverlap(sx, sz, dx, dz, radius, obstacles, bounds)
+    if (escaped) return escaped
+  }
+  return { x: sx, z: sz }
 }
 
 function hits(x: number, z: number, radius: number, obstacles: readonly Obstacle[]): boolean {
@@ -1819,6 +1896,83 @@ function hits(x: number, z: number, radius: number, obstacles: readonly Obstacle
     if (Math.hypot(x - obstacle.x, z - obstacle.z) < radius + obstacle.r) return true
   }
   return false
+}
+
+function nearestOverlap(
+  x: number,
+  z: number,
+  radius: number,
+  obstacles: readonly Obstacle[],
+): Obstacle | null {
+  let best: Obstacle | null = null
+  let bestDepth = 0
+  for (const obstacle of obstacles) {
+    const depth = radius + obstacle.r - Math.hypot(x - obstacle.x, z - obstacle.z)
+    if (depth > bestDepth) {
+      best = obstacle
+      bestDepth = depth
+    }
+  }
+  return best
+}
+
+function escapeOverlap(
+  x: number,
+  z: number,
+  dx: number,
+  dz: number,
+  radius: number,
+  obstacles: readonly Obstacle[],
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+): { x: number; z: number } | null {
+  const nearest = nearestOverlap(x, z, radius, obstacles)
+  if (!nearest) return null
+  const before = Math.hypot(x - nearest.x, z - nearest.z)
+  let ox = x - nearest.x
+  let oz = z - nearest.z
+  let olen = Math.hypot(ox, oz)
+  if (olen < 1e-8) {
+    ox = -nearest.x || 1
+    oz = -nearest.z
+    olen = Math.hypot(ox, oz) || 1
+  }
+  const step = Math.max(Math.hypot(dx, dz), 0.08)
+  const candidates = [
+    { x: clamp(x + dx, bounds.minX, bounds.maxX), z: clamp(z + dz, bounds.minZ, bounds.maxZ) },
+    { x: clamp(x + dx, bounds.minX, bounds.maxX), z },
+    { x, z: clamp(z + dz, bounds.minZ, bounds.maxZ) },
+    {
+      x: clamp(x + (ox / olen) * step, bounds.minX, bounds.maxX),
+      z: clamp(z + (oz / olen) * step, bounds.minZ, bounds.maxZ),
+    },
+  ]
+  let best: { x: number; z: number } | null = null
+  let bestDist = before
+  for (const candidate of candidates) {
+    const dist = Math.hypot(candidate.x - nearest.x, candidate.z - nearest.z)
+    if (dist <= before + 1e-6) continue
+    let worse = false
+    for (const obstacle of obstacles) {
+      if (obstacle === nearest) continue
+      const prev = Math.hypot(x - obstacle.x, z - obstacle.z)
+      const next = Math.hypot(candidate.x - obstacle.x, candidate.z - obstacle.z)
+      const minDist = radius + obstacle.r
+      if (prev < minDist && next < prev - 1e-6) {
+        worse = true
+        break
+      }
+      if (prev >= minDist && next < minDist) {
+        worse = true
+        break
+      }
+    }
+    if (worse) continue
+    if (dist > bestDist) {
+      best = candidate
+      bestDist = dist
+    }
+  }
+  return best
 }
 
 function clamp(v: number, min: number, max: number): number {
