@@ -118,12 +118,18 @@ export const ANIMALS_NORTH: readonly AnimalSpot[] = ANIMALS.map((animal) => ({
   z: animal.z + FARM_NORTH_SHIFT,
 }))
 
-export const PADS: Record<'corn' | 'coop' | 'flowers' | 'berries' | 'pasture', { x: number; z: number }> = {
+export const PADS: Record<Exclude<PlotId, 'home'>, { x: number; z: number }> = {
   corn: { x: 3.4, z: 1.28 },
   coop: { x: 1.2, z: 3.35 },
   flowers: { x: -4.15, z: -0.45 },
   berries: { x: -4.2, z: 2.4 },
   pasture: { x: 1.85, z: 5.85 },
+  home2: { x: -0.95, z: 1.45 + FARM_NORTH_SHIFT },
+  corn2: { x: 3.4, z: 1.28 + FARM_NORTH_SHIFT },
+  coop2: { x: 1.2, z: 3.35 + FARM_NORTH_SHIFT },
+  flowers2: { x: -4.15, z: -0.45 + FARM_NORTH_SHIFT },
+  berries2: { x: -4.2, z: 2.4 + FARM_NORTH_SHIFT },
+  pasture2: { x: 1.85, z: 5.85 + FARM_NORTH_SHIFT },
 }
 
 export const FEEDERS: Record<'coop' | 'pasture' | 'coop2' | 'pasture2', { x: number; z: number }> = {

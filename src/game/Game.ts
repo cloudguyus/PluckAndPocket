@@ -29,7 +29,10 @@ export class Game {
       buy: (id) => this.buy(id),
       doubleFarm: () => this.doubleFarm(),
       reset: () => this.reset(),
+      keepFarming: () => this.keepFarming(),
     })
+    if (this.sim.checkWin()) this.persist()
+    this.play(this.sim.drainEvents())
     this.input = new MoveInput(this.hud.stick, this.hud.knob, () => this.engage())
     this.hud.sync(this.sim.state)
     window.addEventListener('resize', this.onResize)
@@ -98,7 +101,12 @@ export class Game {
       else if (event.type === 'unlock') {
         this.sfx.unlockPlot()
         this.persist()
-      } else if (event.type === 'upgrade' || event.type === 'expand') this.sfx.upgrade()
+      }       else if (event.type === 'upgrade' || event.type === 'expand') this.sfx.upgrade()
+      else if (event.type === 'win') {
+        this.sfx.victory()
+        this.hud.showWin()
+        this.persist()
+      }
     }
   }
 
@@ -131,12 +139,19 @@ export class Game {
     this.hud.sync(this.sim.state)
   }
 
+  private keepFarming(): void {
+    this.hud.hideWin()
+    this.hud.sync(this.sim.state)
+  }
+
   private reset(): void {
     clearState(localStorage)
     const fresh = new FarmSim()
     this.sim.state.seed = fresh.state.seed
     Object.assign(this.sim.state, fresh.state)
     this.sfx.muted = false
+    this.hud.hideWin()
+    this.world.clearFx()
     this.persist()
     this.hud.sync(this.sim.state)
   }

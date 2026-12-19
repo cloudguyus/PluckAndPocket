@@ -31,11 +31,12 @@ import {
   standCap,
   upgradeCosts,
 } from '../src/game/economy'
-import { BOARD, BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, FEEDERS, PADS, STAND_BODY, STAND_POINT, customerSlot } from '../src/game/layout'
+import { BOARD, BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, FEEDERS, PADS, PLAYER_SPAWN, STAND_BODY, STAND_POINT, STARTER_COINS, customerSlot } from '../src/game/layout'
 import {
   FarmSim,
   TUNE,
   applyDoubleFarm,
+  canWin,
   coinValueSum,
   doubleFarmBlock,
   farmBounds,
@@ -46,7 +47,7 @@ import {
   type SimEvent,
 } from '../src/game/sim'
 import { SAVE_KEY, type StorageLike, clearState, fromSave, loadState, toSave, writeState } from '../src/game/storage'
-import { BASE_PLOT_IDS, UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
+import { BASE_PLOT_IDS, EXPAND_PLOT_IDS, UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
 
 let failures = 0
 let passed = 0
@@ -93,6 +94,13 @@ function economyLocks(): void {
   check(FEED_NEED.chicken === 1 && FEED_NEED.cow === 2, 'feed needs')
   check(PLOTS.corn.cost === 36 && PLOTS.coop.cost === 80 && PLOTS.flowers.cost === 140, 'early plot costs')
   check(PLOTS.berries.cost === 240 && PLOTS.pasture.cost === 420 && PLOTS.home.cost === 0, 'later plot costs')
+  check(PLOTS.home2.cost > PLOTS.pasture.cost, 'north hay costs more than the south pasture')
+  check(PLOTS.home2.cost > PLOTS.home.cost, 'north hay costs more than the south hay field')
+  check(PLOTS.corn2.cost > PLOTS.corn.cost && PLOTS.corn2.cost > PLOTS.home2.cost, 'north corn is a second-tier step')
+  check(PLOTS.coop2.cost > PLOTS.coop.cost && PLOTS.coop2.cost > PLOTS.corn2.cost, 'north coop is a second-tier step')
+  check(PLOTS.flowers2.cost > PLOTS.flowers.cost && PLOTS.flowers2.cost > PLOTS.coop2.cost, 'north flowers are a second-tier step')
+  check(PLOTS.berries2.cost > PLOTS.berries.cost && PLOTS.berries2.cost > PLOTS.flowers2.cost, 'north berries are a second-tier step')
+  check(PLOTS.pasture2.cost > PLOTS.pasture.cost && PLOTS.pasture2.cost > PLOTS.berries2.cost, 'north pasture is the last second-tier step')
   check(POCKET_CAPS[0] === 5 && POCKET_CAPS[POCKET_CAPS.length - 1] === 30, 'pocket caps')
   check(BOOT_SPEEDS[0] === 3.5 && HAND_INTERVALS[0] === 0.22 && REACH_RADII[0] === 0.95, 'base skills')
   check(STAND_CAPS[0] === 200 && STAND_CAPS[STAND_CAPS.length - 1] === 1000, 'stand storage caps')
@@ -938,13 +946,22 @@ function helpersCommitAndUnload(): void {
 function doubledReady(hustle: number, standStorage: number): FarmSim {
   const sim = new FarmSim()
   maxEverything(sim)
+  applyDoubleFarm(sim.state)
+  maxEverything(sim)
+  unlockNorth(sim)
   sim.state.upgrades.farmhands = 3
   sim.state.upgrades.hustle = hustle
   sim.state.upgrades.standStorage = standStorage
   syncHelpers(sim.state)
-  applyDoubleFarm(sim.state)
   sim.state.coins = 2500
   return sim
+}
+
+function unlockNorth(sim: FarmSim): void {
+  for (const id of EXPAND_PLOT_IDS) {
+    sim.state.plots[id].unlocked = true
+    sim.state.plots[id].paid = PLOTS[id].cost
+  }
 }
 
 function unstickPinnedHelpers(): void {
@@ -1340,12 +1357,56 @@ function doubleTheFarmGate(): void {
   check(doubleFarmBlock(sim.state).ok, 'double farm unlocks at max progress and 10k')
   const cropsBefore = sim.state.crops.length
   const animalsBefore = sim.state.animals.length
+  sim.state.stand.hay = 12
+  sim.state.player.carry = ['corn', 'egg']
+  sim.state.payAcc = 7
+  sim.state.customers = [
+    { id: 99, x: 0, z: -5, yaw: 0, phase: 'queue', wait: 0, moving: false, lane: 1 },
+  ]
+  sim.state.helpers[0]!.carry = ['hay']
+  sim.placePlayer(3.2, 6.1)
+  sim.state.player.movedOnce = true
+  sim.state.coinsWorld.push({
+    id: 77,
+    x: 2,
+    y: 0.4,
+    z: 2,
+    vx: 0.2,
+    vy: 1,
+    vz: 0.1,
+    value: 9,
+    phase: 'arc',
+  })
   check(sim.doubleFarm(), 'double farm activates')
-  check(sim.state.coins === 0, 'double farm spends 10,000 coins')
   check(sim.state.farmDoubled, 'farmDoubled is set')
+  check(sim.state.coins === 0, 'double farm resets the purse')
+  check(coinValueSum(sim.state) === STARTER_COINS.length, 'fresh starter coins sit on the ground')
+  check(sim.state.coinsWorld.length === STARTER_COINS.length, 'old ground coins are cleared')
+  check(sim.state.coinsWorld.every((coin) => coin.phase === 'sit' && coin.value === 1), 'starter coins sit still')
+  check(sim.state.stand.hay === 0 && sim.state.stand.egg === 0, 'the stand is empty')
+  check(sim.state.player.carry.length === 0, 'pockets start empty')
+  check(sim.state.payAcc === 0, 'pad payments start over')
+  check(sim.state.customers.length === 0, 'customers leave with the prestige reset')
+  check(sim.state.helpers.length === 0, 'farmhands leave with the prestige reset')
+  check(sim.state.player.x === PLAYER_SPAWN.x && sim.state.player.z === PLAYER_SPAWN.z, 'the farmer returns to spawn')
+  check(sim.state.player.movedOnce === false, 'the farmer has not walked the new run')
+  check(UPGRADE_IDS.every((id) => sim.state.upgrades[id] === 0), 'every upgrade resets to level 0')
+  check(sim.state.plots.home.unlocked, 'south hay stays open')
+  check(
+    BASE_PLOT_IDS.filter((id) => id !== 'home').every((id) => !sim.state.plots[id].unlocked && sim.state.plots[id].paid === 0),
+    'the other south plots lock again',
+  )
+  check(
+    EXPAND_PLOT_IDS.every((id) => !sim.state.plots[id].unlocked && sim.state.plots[id].paid === 0),
+    'all six north plots start locked',
+  )
   check(sim.state.crops.length === cropsBefore * 2, 'a second set of crops appears')
   check(sim.state.animals.length === animalsBefore * 2, 'a second set of animals appears')
-  check(sim.state.plots.home2.unlocked && sim.state.plots.pasture2.unlocked, 'north plots open with the expansion')
+  const hay = sim.state.crops.find((crop) => crop.id === 'hay-0')
+  check(hay?.growth === 1, 'starter hay is ripe again')
+  check(sim.state.crops.filter((crop) => crop.plot === 'home2').every((crop) => crop.growth === 0), 'north hay starts unripe')
+  check(sim.state.animals.every((animal) => animal.feed === 0 && animal.timer === 0 && !animal.ready), 'animal timers start fresh')
+  check(!sim.doubleFarm(), 'double farm cannot trigger twice')
   check(farmBounds(sim.state).maxZ === BOUNDS_DOUBLED.maxZ, 'bounds grow north')
   check(BOUNDS_DOUBLED.maxZ > BOUNDS.maxZ, 'the doubled yard is larger')
   sim.placePlayer(0, 18.4)
@@ -1357,23 +1418,201 @@ function doubleTheFarmGate(): void {
   check(saved.farmDoubled, 'doubled farm persists')
   check(saved.crops.some((crop) => crop.id.endsWith('-n')), 'north crops persist')
   check(saved.animals.some((animal) => animal.id.endsWith('-n')), 'north animals persist')
+  check(EXPAND_PLOT_IDS.every((id) => !saved.plots[id].unlocked && saved.plots[id].paid === 0), 'locked north plots persist')
 
-  const legacy = toSave(new FarmSim().state) as { farmDoubled?: boolean; upgrades: Record<string, number> }
+  const legacy = toSave(new FarmSim().state) as { farmDoubled?: boolean; won?: boolean; upgrades: Record<string, number> }
   delete legacy.farmDoubled
+  delete legacy.won
   delete legacy.upgrades.standStorage
   delete legacy.upgrades.autoBank
   delete legacy.upgrades.advertise
   const migrated = fromSave(legacy)
   check(!migrated.farmDoubled, 'old saves default farmDoubled to false')
+  check(!migrated.won, 'old saves default won to false')
   check(migrated.upgrades.standStorage === 0 && migrated.upgrades.autoBank === 0 && migrated.upgrades.advertise === 0, 'old saves default the new upgrades')
   check(standCap(migrated.upgrades) === 200, 'migrated stands use the new base capacity')
 
-  const reset = new FarmSim()
-  maxEverything(reset)
-  reset.state.coins = 10000
-  reset.doubleFarm()
-  const fresh = new FarmSim()
-  check(!fresh.state.farmDoubled && fresh.state.crops.length === cropsBefore, 'reset farm returns to the original yard')
+  const oldDouble = toSave(sim.state) as {
+    farmDoubled: boolean
+    plots: Record<string, { paid: number; unlocked: boolean }>
+    coins: number
+    upgrades: Record<string, number>
+  }
+  oldDouble.coins = 2400
+  for (const id of BASE_PLOT_IDS) oldDouble.plots[id] = { paid: PLOTS[id].cost, unlocked: true }
+  for (const id of EXPAND_PLOT_IDS) oldDouble.plots[id] = { paid: 0, unlocked: true }
+  for (const id of UPGRADE_IDS) oldDouble.upgrades[id] = 0
+  oldDouble.upgrades.pockets = 5
+  oldDouble.upgrades.boots = 4
+  oldDouble.upgrades.hands = 4
+  oldDouble.upgrades.reach = 3
+  oldDouble.upgrades.farmhands = 3
+  oldDouble.upgrades.hustle = 3
+  oldDouble.upgrades.cashier = 3
+  oldDouble.upgrades.standStorage = 4
+  oldDouble.upgrades.autoBank = 1
+  oldDouble.upgrades.advertise = 10
+  const restoredOld = fromSave(oldDouble)
+  check(restoredOld.farmDoubled, 'an older doubled save still loads')
+  check(restoredOld.coins === 2400, 'an older doubled save keeps its purse')
+  check(EXPAND_PLOT_IDS.every((id) => restoredOld.plots[id].unlocked), 'an older doubled save keeps north plots open')
+  check(restoredOld.upgrades.advertise === 10, 'an older doubled save keeps maxed upgrades')
+
+  northPadsAndFarmhands()
+  northSaveAndReset(cropsBefore)
+}
+
+function northPadsAndFarmhands(): void {
+  const sim = new FarmSim()
+  maxEverything(sim)
+  sim.state.coins = 10000
+  check(sim.doubleFarm(), 'pad test doubles the farm')
+  for (const id of EXPAND_PLOT_IDS) {
+    check(PLOTS[id].cost > PLOTS[id === 'home2' ? 'home' : id === 'corn2' ? 'corn' : id === 'coop2' ? 'coop' : id === 'flowers2' ? 'flowers' : id === 'berries2' ? 'berries' : 'pasture'].cost, `${id} costs more than its south plot`)
+    sim.state.coins = PLOTS[id].cost
+    sim.placePlayer(PADS[id].x, PADS[id].z)
+    sim.state.player.movedOnce = true
+    const seconds = PLOTS[id].cost / TUNE.payPerSecond + 0.2
+    steps(sim, seconds)
+    check(sim.state.plots[id].unlocked, `${id} opens from its own pad`)
+    check(sim.state.plots[id].paid === PLOTS[id].cost, `${id} paid clamps to its cost`)
+    sim.state.plots[id].unlocked = false
+    sim.state.plots[id].paid = 0
+  }
+
+  sim.state.plots.home2.unlocked = false
+  sim.state.plots.corn2.unlocked = true
+  sim.state.plots.corn2.paid = PLOTS.corn2.cost
+  sim.state.coins = 40
+  sim.placePlayer(PADS.home2.x, PADS.home2.z)
+  steps(sim, 1)
+  check(sim.state.plots.home2.paid === 20 && !sim.state.plots.home2.unlocked, 'a north pad keeps partial payment')
+  check(sim.state.plots.corn2.unlocked, 'unlocking one north plot leaves the others independent')
+
+  const crew = new FarmSim()
+  maxEverything(crew)
+  crew.state.coins = 10000
+  crew.doubleFarm()
+  crew.state.upgrades.farmhands = 1
+  syncHelpers(crew.state)
+  const hand = crew.state.helpers[0]
+  if (!hand) throw new Error('missing north hand')
+  for (const crop of crew.state.crops) crop.growth = crop.plot === 'home2' || crop.plot === 'corn2' ? 1 : 0
+  const northHay = crew.state.crops.find((crop) => crop.plot === 'home2')
+  const northCorn = crew.state.crops.find((crop) => crop.plot === 'corn2')
+  if (!northHay || !northCorn) throw new Error('missing north crops')
+  hand.x = northHay.x
+  hand.z = northHay.z
+  hand.carry = []
+  hand.cooldown = 0
+  steps(crew, 1.4)
+  check(northHay.growth === 1, 'a farmhand ignores a locked north hay field')
+  check(hand.job.plot !== 'home2', 'a farmhand does not claim a locked north plot')
+
+  crew.state.plots.home2.unlocked = true
+  crew.state.plots.home2.paid = PLOTS.home2.cost
+  hand.x = northHay.x
+  hand.z = northHay.z
+  hand.carry = []
+  hand.cooldown = 0
+  hand.job = { kind: 'idle', plot: null }
+  steps(crew, 1.4)
+  check(northHay.growth < 1, 'a farmhand harvests north hay once it is unlocked')
+
+  crew.state.plots.coop2.unlocked = false
+  const northHen = crew.state.animals.find((animal) => animal.plot === 'coop2')
+  if (!northHen) throw new Error('missing north hen')
+  northHen.feed = 0
+  northHen.ready = false
+  northHen.timer = 0
+  hand.carry = ['hay']
+  hand.x = FEEDERS.coop2.x
+  hand.z = FEEDERS.coop2.z
+  hand.cooldown = 0
+  hand.job = { kind: 'idle', plot: null }
+  for (const crop of crew.state.crops) crop.growth = 0
+  steps(crew, 1.2)
+  check(northHen.feed === 0, 'a farmhand does not feed a locked north coop')
+  crew.state.plots.coop2.unlocked = true
+  crew.state.plots.coop2.paid = PLOTS.coop2.cost
+  hand.carry = ['hay']
+  hand.x = FEEDERS.coop2.x
+  hand.z = FEEDERS.coop2.z
+  hand.cooldown = 0
+  hand.job = { kind: 'idle', plot: null }
+  steps(crew, 1.2)
+  check(northHen.feed >= 1 || northHen.timer > 0 || northHen.ready, 'a farmhand feeds the north coop once it opens')
+
+  northHen.ready = true
+  crew.state.plots.coop2.unlocked = false
+  hand.carry = []
+  hand.x = northHen.x
+  hand.z = northHen.z
+  hand.cooldown = 0
+  hand.job = { kind: 'idle', plot: null }
+  steps(crew, 0.8)
+  check(northHen.ready, 'a farmhand does not collect from a locked north coop')
+}
+
+function northSaveAndReset(cropsBefore: number): void {
+  const sim = new FarmSim()
+  maxEverything(sim)
+  sim.state.coins = 10000
+  sim.doubleFarm()
+  sim.state.plots.corn2.paid = 120
+  sim.state.plots.flowers2.unlocked = true
+  sim.state.plots.flowers2.paid = PLOTS.flowers2.cost
+  const saved = fromSave(toSave(sim.state))
+  check(saved.plots.corn2.paid === 120 && !saved.plots.corn2.unlocked, 'partial north pad progress survives')
+  check(saved.plots.flowers2.unlocked && saved.plots.flowers2.paid === PLOTS.flowers2.cost, 'an unlocked north plot survives')
+  check(!saved.plots.home2.unlocked && saved.plots.home2.paid === 0, 'untouched north plots stay locked after load')
+
+  const store = memory()
+  writeState(sim.state, store)
+  const loaded = loadState(store)
+  check(loaded.plots.corn2.paid === 120 && loaded.plots.flowers2.unlocked, 'storage keeps individual north plot state')
+  clearState(store)
+  const fresh = loadState(store)
+  check(!fresh.farmDoubled && fresh.crops.length === cropsBefore, 'reset farm returns to the original yard')
+  check(!fresh.plots.corn.unlocked && fresh.plots.home.unlocked, 'reset farm restores the original south locks')
+  check(EXPAND_PLOT_IDS.every((id) => !fresh.plots[id].unlocked), 'reset farm drops the north plots')
+}
+
+function winCondition(): void {
+  const sim = new FarmSim()
+  check(!sim.state.won && !canWin(sim.state), 'a fresh farm has not won')
+  maxEverything(sim)
+  sim.state.coins = 10000
+  check(!canWin(sim.state), 'maxing the south farm is not a win')
+  sim.doubleFarm()
+  check(!sim.state.won && !canWin(sim.state), 'doubling the farm is not a win')
+  maxEverything(sim)
+  check(!canWin(sim.state), 'maxing upgrades on the doubled farm still needs the north plots')
+  unlockNorth(sim)
+  sim.state.upgrades.advertise = 0
+  check(!canWin(sim.state), 'opening every plot still needs maxed upgrades')
+  sim.state.upgrades.advertise = 10
+  check(canWin(sim.state), 'the doubled farm wins when every plot and upgrade is done')
+  sim.tick(0.05, 0, 0)
+  const first = sim.drainEvents().filter((event) => event.type === 'win')
+  check(sim.state.won, 'the win flag sets when the milestone lands')
+  check(first.length === 1, 'the win event fires once')
+  sim.tick(0.05, 0, 0)
+  check(sim.drainEvents().every((event) => event.type !== 'win'), 'the win event does not fire again')
+
+  const saved = fromSave(toSave(sim.state))
+  check(saved.won, 'won persists across reload')
+  const resumed = new FarmSim(saved)
+  check(resumed.state.won, 'a reloaded winner stays won')
+  check(!resumed.checkWin(), 'reload does not retrigger the win')
+  resumed.tick(0.05, 0, 0)
+  check(resumed.drainEvents().every((event) => event.type !== 'win'), 'a reloaded winner does not emit win again')
+
+  const store = memory()
+  writeState(sim.state, store)
+  clearState(store)
+  const reset = loadState(store)
+  check(!reset.won && !reset.farmDoubled, 'reset farm clears the win')
 }
 
 function failNow(message: string): never {
@@ -1397,6 +1636,7 @@ standStorageScales()
 autoBankCreditsSales()
 advertiseThroughputAndClearance()
 doubleTheFarmGate()
+winCondition()
 saving()
 dayOnTheFarm()
 

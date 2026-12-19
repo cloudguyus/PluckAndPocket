@@ -62,6 +62,24 @@ export class Sfx {
     this.tone(740, 0.1, 'sine', 0.03, 0.06)
   }
 
+  victory(): void {
+    if (this.muted) return
+    const notes: { freq: number; delay: number; dur: number }[] = [
+      { freq: 523, delay: 0, dur: 0.16 },
+      { freq: 659, delay: 0.12, dur: 0.16 },
+      { freq: 784, delay: 0.24, dur: 0.16 },
+      { freq: 1046, delay: 0.38, dur: 0.28 },
+      { freq: 784, delay: 0.62, dur: 0.14 },
+      { freq: 880, delay: 0.76, dur: 0.14 },
+      { freq: 988, delay: 0.9, dur: 0.14 },
+      { freq: 1175, delay: 1.06, dur: 0.42 },
+    ]
+    for (const note of notes) {
+      this.tone(note.freq, note.dur, 'triangle', 0.045, note.delay)
+      this.tone(note.freq * 2, note.dur * 0.7, 'sine', 0.018, note.delay)
+    }
+  }
+
   private allow(name: string, gap: number): boolean {
     if (this.muted) return false
     const ctx = this.context()

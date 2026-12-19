@@ -60,7 +60,18 @@ Pads take 20 coins a second while you stand on them, and they never charge past 
 
 Hustle can be bought only after the first farmhand. Each farmhand carries 8 goods and walks at 2.45 times the hustle multiplier. Customers stay on the road in front of the stand. Each shopper takes 1 of every product type currently stocked. When fewer than 5 types are on the stand, the basket fills from remaining stock until it holds 5 items, or until the stand is empty. The whole basket pays out as one sale.
 
-**Double the Farm** unlocks only after every base plot and pen is open, every upgrade is maxed, and the bank holds 10,000 coins. It costs 10,000 coins, doubles the yard to the north, and opens a matching hay field, corn patch, flower garden, berry row, chicken coop, and cow pasture. Farmhands work the new plots too. Reset Farm restores the original yard.
+**Double the Farm** unlocks only after every base plot and pen is open, every upgrade is maxed, and the bank holds 10,000 coins. It doubles the yard to the north and starts a fresh run on that larger map: coins return to 0 with the four starter coins, upgrades reset, only the south hay field stays open, and the six north plots wait behind higher-priced pads. Farmhands work a north plot only after it is unlocked. Reset Farm restores the original yard.
+
+| North plot | Cost |
+| --- | --- |
+| North hay field | 520 |
+| North corn patch | 680 |
+| North chicken coop | 840 |
+| North flower garden | 1,020 |
+| North berry row | 1,240 |
+| North cow pasture | 1,500 |
+
+You win once the farm is doubled, all 12 plots are open, and every upgrade is maxed. A winner banner offers Keep Farming or Play Again.
 
 The visible stack on the farmer's back shows up to 16 items. The pocket counter shows the full count.
 
@@ -85,7 +96,7 @@ npm run preview   # serve dist/
 
 ## Save
 
-The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, whether the farmer has already walked, mute, and whether the farm has been doubled. Older saves that lack the new upgrade fields or `farmDoubled` still load: missing upgrades start at 0 and the farm stays the original size. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
+The save key is `pluckandpocket.save.v1`. It stores coins, the stack, crop growth, animal feed, plot payments, upgrades, helper positions, loose coins, whether the farmer has already walked, mute, whether the farm has been doubled, each north plot's unlock progress, and whether the farm has been won. Older saves that lack the new upgrade fields, `farmDoubled`, or `won` still load: missing upgrades start at 0, the farm stays the original size, and a win is not invented. An older doubled save that already opened the north plots keeps those plots open. A broken file or a different version starts a new farm. Coins still in the air are saved where they landed. Reset Farm deletes the key.
 
 ## Deploy on Vercel
 

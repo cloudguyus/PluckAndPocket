@@ -1,9 +1,11 @@
 import {
   BASE_PLOT_IDS,
   ITEM_IDS,
+  PLOT_IDS,
   UPGRADE_IDS,
   type AnimalKind,
   type CropKind,
+  type ExpandPlotId,
   type ItemId,
   type PlotId,
   type UpgradeId,
@@ -69,12 +71,28 @@ export const PLOTS: Record<PlotId, PlotInfo> = {
   flowers: { name: 'Flower garden', cost: 140, blurb: 'Four flower beds.' },
   berries: { name: 'Berry row', cost: 240, blurb: 'Four berry bushes.' },
   pasture: { name: 'Cow pasture', cost: 420, blurb: 'Two cows. Each needs two hay to give milk.' },
-  home2: { name: 'North hay field', cost: 0, blurb: 'A second hay field on the doubled farm.' },
-  corn2: { name: 'North corn patch', cost: 0, blurb: 'A second corn patch on the doubled farm.' },
-  coop2: { name: 'North chicken coop', cost: 0, blurb: 'A second coop on the doubled farm.' },
-  flowers2: { name: 'North flower garden', cost: 0, blurb: 'A second flower garden on the doubled farm.' },
-  berries2: { name: 'North berry row', cost: 0, blurb: 'A second berry row on the doubled farm.' },
-  pasture2: { name: 'North cow pasture', cost: 0, blurb: 'A second pasture on the doubled farm.' },
+  home2: { name: 'North hay field', cost: 520, blurb: 'A second hay field on the doubled farm.' },
+  corn2: { name: 'North corn patch', cost: 680, blurb: 'A second corn patch on the doubled farm.' },
+  coop2: { name: 'North chicken coop', cost: 840, blurb: 'A second coop on the doubled farm.' },
+  flowers2: { name: 'North flower garden', cost: 1020, blurb: 'A second flower garden on the doubled farm.' },
+  berries2: { name: 'North berry row', cost: 1240, blurb: 'A second berry row on the doubled farm.' },
+  pasture2: { name: 'North cow pasture', cost: 1500, blurb: 'A second pasture on the doubled farm.' },
+}
+
+/** Short world-space pad titles that stay readable on a phone. */
+export const PAD_LABEL: Record<PlotId, string> = {
+  home: 'Hay field',
+  corn: 'Corn patch',
+  coop: 'Chicken coop',
+  flowers: 'Flower garden',
+  berries: 'Berry row',
+  pasture: 'Cow pasture',
+  home2: 'North hay',
+  corn2: 'North corn',
+  coop2: 'North coop',
+  flowers2: 'North flowers',
+  berries2: 'North berries',
+  pasture2: 'North pasture',
 }
 
 /** The order expansion pads should be bought. Any pad can be paid early. */
@@ -85,6 +103,8 @@ export const PLOT_ORDER: readonly Exclude<PlotId, 'home' | 'home2' | 'corn2' | '
   'berries',
   'pasture',
 ]
+
+export const NORTH_PLOT_ORDER: readonly ExpandPlotId[] = ['home2', 'corn2', 'coop2', 'flowers2', 'berries2', 'pasture2']
 
 export const POCKET_CAPS = [5, 8, 12, 16, 22, 30] as const
 export const BOOT_SPEEDS = [3.5, 4.2, 5.0, 5.9, 6.9] as const
@@ -380,6 +400,10 @@ export function upgradesMaxed(upgrades: UpgradeLevels): boolean {
 
 export function basePlotsOpen(plots: Record<PlotId, { unlocked: boolean }>): boolean {
   return BASE_PLOT_IDS.every((id) => plots[id]?.unlocked)
+}
+
+export function allPlotsOpen(plots: Record<PlotId, { unlocked: boolean }>): boolean {
+  return PLOT_IDS.every((id) => plots[id]?.unlocked)
 }
 
 export function clampLevel(level: number, max: number): number {

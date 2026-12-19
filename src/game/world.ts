@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { PLOTS, standBadgeText, standCap } from './economy'
+import { PAD_LABEL, PLOTS, standBadgeText, standCap } from './economy'
 import {
   ANIMALS,
   ANIMALS_NORTH,
@@ -16,7 +16,7 @@ import {
   fenceRect,
 } from './layout'
 import type { FarmState, SimEvent } from './sim'
-import { ITEM_IDS, type ItemId, type PlotId } from './types'
+import { EXPAND_PLOT_IDS, ITEM_IDS, type ItemId, type PlotId } from './types'
 
 const SKY = 0x9fd4f5
 
@@ -274,6 +274,14 @@ export class World {
   }
 
   destroy(): void {
+    this.clearFx()
+    this.syncPadSet(false)
+    for (const pad of this.pads) {
+      this.scene.remove(pad.group)
+      disposeObject(pad.group)
+      pad.tex.dispose()
+    }
+    this.pads.length = 0
     this.clearYardExtras()
     this.renderer.dispose()
   }
@@ -302,6 +310,7 @@ export class World {
       this.burst(event.x, event.z, 0xf0b429, 5)
       this.floatNote(event.x, event.z, `+${event.value}`)
     } else if (event.type === 'expand') {
+      this.clearFx()
       this.burst(0, 8.4, 0xf0b429, 10)
     } else if (event.type === 'ready') {
       this.burst(event.x, event.z, event.item === 'egg' ? 0xf6f1e6 : 0xd7ecff, 3)
@@ -337,7 +346,7 @@ export class World {
       pad.ring.scale.setScalar(pulse)
       if (pad.paid !== plot.paid) {
         pad.paid = plot.paid
-        paintPad(pad.ctx, PLOTS[id].name, plot.paid > 0 ? `${plot.paid}/${PLOTS[id].cost}` : String(PLOTS[id].cost))
+        paintPad(pad.ctx, PAD_LABEL[id], plot.paid > 0 ? `${plot.paid}/${PLOTS[id].cost}` : String(PLOTS[id].cost))
         pad.tex.needsUpdate = true
       }
     }
@@ -508,6 +517,7 @@ export class World {
     this.crops.clear()
     this.buildCrops(CROPS)
     this.buildAnimals(ANIMALS)
+    this.syncPadSet(doubled)
     if (doubled) {
       this.coopNorth = buildCoop(COOP_BODY_NORTH.x, COOP_BODY_NORTH.z)
       this.pastureNorth = buildPasture(FEEDERS.pasture2.x, FEEDERS.pasture2.z, FEEDERS.coop2.x, FEEDERS.coop2.z)
@@ -515,6 +525,17 @@ export class World {
       this.scene.add(this.pastureNorth)
       this.buildCrops(CROPS_NORTH)
       this.buildAnimals(ANIMALS_NORTH)
+    }
+  }
+
+  clearFx(): void {
+    for (const mote of this.motes) {
+      mote.life = 0
+      mote.mesh.visible = false
+    }
+    for (const note of this.notes) {
+      note.life = 0
+      note.sprite.visible = false
     }
   }
 
@@ -690,33 +711,50 @@ export class World {
   }
 
   private buildPads(): void {
-    const ids = ['corn', 'coop', 'flowers', 'berries', 'pasture'] as const
-    for (const id of ids) {
-      const spot = PADS[id]
-      const group = new THREE.Group()
-      group.name = id
-      group.position.set(spot.x, 0, spot.z)
-      const disc = new THREE.Mesh(new THREE.CircleGeometry(0.72, 20), new THREE.MeshBasicMaterial({ color: 0x16351c, transparent: true, opacity: 0.35 }))
-      disc.rotation.x = -Math.PI / 2
-      disc.position.y = 0.07
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.62, 0.07, 8, 22), new THREE.MeshBasicMaterial({ color: 0xb6ff6a }))
-      ring.rotation.x = -Math.PI / 2
-      ring.position.y = 0.1
-      const canvas = document.createElement('canvas')
-      canvas.width = 256
-      canvas.height = 128
-      const ctx = canvas.getContext('2d')
-      if (!ctx) continue
-      const tex = new THREE.CanvasTexture(canvas)
-      tex.colorSpace = THREE.SRGBColorSpace
-      paintPad(ctx, PLOTS[id].name, String(PLOTS[id].cost))
-      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
-      sprite.position.y = 1.15
-      sprite.scale.set(1.7, 0.85, 1)
-      group.add(disc, ring, sprite)
-      this.scene.add(group)
-      this.pads.push({ group, ring, canvas, ctx, tex, paid: 0 })
+    this.syncPadSet(false)
+  }
+
+  private syncPadSet(doubled: boolean): void {
+    const want = new Set<string>(['corn', 'coop', 'flowers', 'berries', 'pasture', ...(doubled ? EXPAND_PLOT_IDS : [])])
+    for (let i = this.pads.length - 1; i >= 0; i--) {
+      const pad = this.pads[i]
+      if (want.has(pad.group.name)) continue
+      this.scene.remove(pad.group)
+      disposeObject(pad.group)
+      pad.tex.dispose()
+      this.pads.splice(i, 1)
     }
+    for (const id of want) {
+      if (this.pads.some((pad) => pad.group.name === id)) continue
+      this.addPad(id as Exclude<PlotId, 'home'>)
+    }
+  }
+
+  private addPad(id: Exclude<PlotId, 'home'>): void {
+    const spot = PADS[id]
+    const group = new THREE.Group()
+    group.name = id
+    group.position.set(spot.x, 0, spot.z)
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(0.72, 20), new THREE.MeshBasicMaterial({ color: 0x16351c, transparent: true, opacity: 0.35 }))
+    disc.rotation.x = -Math.PI / 2
+    disc.position.y = 0.07
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.62, 0.07, 8, 22), new THREE.MeshBasicMaterial({ color: 0xb6ff6a }))
+    ring.rotation.x = -Math.PI / 2
+    ring.position.y = 0.1
+    const canvas = document.createElement('canvas')
+    canvas.width = 256
+    canvas.height = 128
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.colorSpace = THREE.SRGBColorSpace
+    paintPad(ctx, PAD_LABEL[id], String(PLOTS[id].cost))
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
+    sprite.position.y = 1.15
+    sprite.scale.set(1.7, 0.85, 1)
+    group.add(disc, ring, sprite)
+    this.scene.add(group)
+    this.pads.push({ group, ring, canvas, ctx, tex, paid: 0 })
   }
 
   private buildCoinPool(): void {
@@ -1347,7 +1385,12 @@ function paintPad(ctx: CanvasRenderingContext2D, title: string, sub: string): vo
   ctx.fill()
   ctx.fillStyle = '#245024'
   ctx.textAlign = 'center'
-  ctx.font = '700 28px sans-serif'
+  let size = 28
+  ctx.font = `700 ${size}px sans-serif`
+  while (size > 18 && ctx.measureText(title).width > 216) {
+    size -= 1
+    ctx.font = `700 ${size}px sans-serif`
+  }
   ctx.fillText(title, 128, 58)
   ctx.fillStyle = '#8a5a12'
   ctx.font = '700 30px sans-serif'

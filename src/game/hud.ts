@@ -48,6 +48,10 @@ export class Hud {
   private readonly expandAction: HTMLElement
   private readonly resetButton: HTMLButtonElement
   private readonly settingsMute: HTMLButtonElement
+  private readonly winScrim: HTMLElement
+  private readonly confetti: HTMLCanvasElement
+  private confettiRaf = 0
+  private confettiBits: ConfettiBit[] = []
   private coinText = ''
   private carryText = ''
   private stockText = ''
@@ -64,6 +68,7 @@ export class Hud {
       buy: (id: UpgradeId) => void
       doubleFarm: () => void
       reset: () => void
+      keepFarming: () => void
     },
   ) {
     root.innerHTML = `
@@ -87,7 +92,7 @@ export class Hud {
           <button type="button" class="icon-btn" id="settings" aria-label="Settings">Settings</button>
         </div>
       </header>
-      <p class="hint" id="hint"></p>
+      <p class="hint" id="hint" hidden></p>
       <div class="prompt" id="prompt" hidden></div>
       <button type="button" class="upgrades-btn" id="open-upgrades">Upgrades</button>
       <div class="scrim" id="upgrade-scrim" hidden>
@@ -98,6 +103,18 @@ export class Hud {
           </div>
           <p class="shop-balance" id="upgrade-purse">0 coins</p>
           <div class="shop-list" id="upgrade-list"></div>
+        </div>
+      </div>
+      <canvas id="confetti" hidden></canvas>
+      <div class="scrim win-scrim" id="win-scrim" hidden>
+        <div class="sheet win-sheet" role="dialog" aria-labelledby="win-title">
+          <p class="eyebrow">The doubled farm is finished</p>
+          <h2 id="win-title">You win!</h2>
+          <p class="fine">Every plot and pen is open, every upgrade is maxed, and the north yard is yours. Keep farming, or start a fresh run.</p>
+          <div class="stack">
+            <button type="button" class="primary" id="keep-farming">Keep Farming</button>
+            <button type="button" class="secondary" id="play-again">Play Again</button>
+          </div>
         </div>
       </div>
       <div class="scrim" id="settings-scrim" hidden>
@@ -120,6 +137,7 @@ export class Hud {
     this.carry = must(root, '#carry')
     this.stock = must(root, '#stock')
     this.hint = must(root, '#hint')
+    this.hint.hidden = true
     this.prompt = must(root, '#prompt')
     this.mute = mustButton(root, '#mute')
     this.settingsButton = mustButton(root, '#settings')
@@ -129,6 +147,8 @@ export class Hud {
     this.upgradePurse = must(root, '#upgrade-purse')
     this.resetButton = mustButton(root, '#reset')
     this.settingsMute = mustButton(root, '#settings-mute')
+    this.winScrim = must(root, '#win-scrim')
+    this.confetti = must(root, '#confetti') as HTMLCanvasElement
 
     const list = must(root, '#upgrade-list')
     this.rows = UPGRADE_IDS.map((id) => {
@@ -175,6 +195,8 @@ export class Hud {
     mustButton(root, '#settings-close').addEventListener('click', () => this.closeSettings())
     mustButton(root, '#settings-done').addEventListener('click', () => this.closeSettings())
     this.resetButton.addEventListener('click', () => this.onReset())
+    mustButton(root, '#keep-farming').addEventListener('click', () => this.actions.keepFarming())
+    mustButton(root, '#play-again').addEventListener('click', () => this.actions.reset())
     this.upgradeScrim.addEventListener('pointerdown', (event) => {
       if (event.target === this.upgradeScrim) this.upgradeScrim.hidden = true
     })
@@ -192,7 +214,20 @@ export class Hud {
   }
 
   sheetOpen(): boolean {
-    return !this.upgradeScrim.hidden || !this.settingsScrim.hidden
+    return !this.upgradeScrim.hidden || !this.settingsScrim.hidden || !this.winScrim.hidden
+  }
+
+  showWin(): void {
+    this.dismissVeil()
+    this.upgradeScrim.hidden = true
+    this.settingsScrim.hidden = true
+    this.winScrim.hidden = false
+    this.startConfetti()
+  }
+
+  hideWin(): void {
+    this.winScrim.hidden = true
+    this.stopConfetti()
   }
 
   dismissVeil(): void {
@@ -278,15 +313,15 @@ export class Hud {
     const gate = doubleFarmBlock(state)
     this.expandTitle.textContent = 'Double the Farm'
     this.expandDetail.textContent = state.farmDoubled
-      ? 'The north yard is open'
+      ? 'The doubled farm is active'
       : `Plots ${plotsOpen}/${BASE_PLOT_IDS.length} · Upgrades ${upgradeMax}/${UPGRADE_IDS.length} · Coins ${Math.min(state.coins, DOUBLE_FARM_COST)}/${DOUBLE_FARM_COST}`
     this.expandBlurb.textContent = state.farmDoubled
-      ? 'A matching hay field, corn patch, flowers, berries, coop, and pasture sit north of the first yard.'
-      : 'Unlocks after every plot and upgrade is maxed and the bank holds 10,000 coins. Costs 10,000 coins and opens a second matching yard.'
+      ? 'The yard is twice as large. This run started fresh: only the south hay field is open, and the north plots wait behind higher-priced pads.'
+      : 'Unlocks after every plot and upgrade is maxed and the bank holds 10,000 coins. Doubles the yard to the north and starts a fresh run on the larger map.'
     this.expandAction.textContent = state.farmDoubled
-      ? 'Doubled'
+      ? 'Active'
       : gate.ok
-        ? `Buy · ${DOUBLE_FARM_COST}`
+        ? `Start · ${DOUBLE_FARM_COST}`
         : `${gate.reason} · ${DOUBLE_FARM_COST}`
     this.expandCard.disabled = !gate.ok
     this.expandCard.classList.toggle('locked', !gate.ok && !state.farmDoubled)
@@ -319,6 +354,67 @@ export class Hud {
     this.resetArmed = false
     this.resetTimer = 0
     this.resetButton.textContent = 'Reset Farm'
+  }
+
+  private startConfetti(): void {
+    this.stopConfetti()
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const canvas = this.confetti
+    const width = window.innerWidth
+    const height = window.innerHeight
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    canvas.hidden = false
+    canvas.width = Math.max(1, Math.floor(width * dpr))
+    canvas.height = Math.max(1, Math.floor(height * dpr))
+    canvas.style.width = `${width}px`
+    canvas.style.height = `${height}px`
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    const colors = ['#e2a63b', '#2f7d32', '#c4543a', '#3d8ebf', '#f0d36b', '#f27caa']
+    this.confettiBits = Array.from({ length: 90 }, () => ({
+      x: Math.random() * width,
+      y: -20 - Math.random() * height * 0.4,
+      vx: (Math.random() - 0.5) * 80,
+      vy: 70 + Math.random() * 110,
+      w: 6 + Math.random() * 6,
+      h: 8 + Math.random() * 8,
+      rot: Math.random() * Math.PI,
+      vr: (Math.random() - 0.5) * 6,
+      color: colors[Math.floor(Math.random() * colors.length)] ?? '#e2a63b',
+    }))
+    let last = performance.now()
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, (now - last) / 1000)
+      last = now
+      ctx.clearRect(0, 0, width, height)
+      for (const bit of this.confettiBits) {
+        bit.x += bit.vx * dt
+        bit.y += bit.vy * dt
+        bit.rot += bit.vr * dt
+        if (bit.y > height + 20) {
+          bit.y = -16
+          bit.x = Math.random() * width
+        }
+        ctx.save()
+        ctx.translate(bit.x, bit.y)
+        ctx.rotate(bit.rot)
+        ctx.fillStyle = bit.color
+        ctx.fillRect(-bit.w / 2, -bit.h / 2, bit.w, bit.h)
+        ctx.restore()
+      }
+      this.confettiRaf = requestAnimationFrame(tick)
+    }
+    this.confettiRaf = requestAnimationFrame(tick)
+  }
+
+  private stopConfetti(): void {
+    if (this.confettiRaf) cancelAnimationFrame(this.confettiRaf)
+    this.confettiRaf = 0
+    this.confettiBits = []
+    const ctx = this.confetti.getContext('2d')
+    if (ctx) ctx.clearRect(0, 0, this.confetti.width, this.confetti.height)
+    this.confetti.hidden = true
   }
 }
 
@@ -359,9 +455,22 @@ function hintFor(state: FarmState): string {
   if (!state.plots.corn.unlocked) return 'Stand on the glowing pad until the corn patch opens.'
   if (state.upgrades.farmhands === 0 && state.plots.corn.unlocked) return 'Upgrades hires a farmhand to pluck, feed, and stock.'
   if (!state.farmDoubled && basePlotsOpen(state.plots) && upgradesMaxed(state.upgrades) && state.coins >= DOUBLE_FARM_COST) {
-    return 'Upgrades can Double the Farm and open a matching north yard.'
+    return 'Upgrades can Double the Farm, expand the yard, and start a fresh run.'
   }
+  if (state.farmDoubled && !state.plots.home2.unlocked) return 'Stand on a north pad to open the next field on the doubled farm.'
   return ''
+}
+
+interface ConfettiBit {
+  x: number
+  y: number
+  vx: number
+  vy: number
+  w: number
+  h: number
+  rot: number
+  vr: number
+  color: string
 }
 
 function must(root: ParentNode, selector: string): HTMLElement {
