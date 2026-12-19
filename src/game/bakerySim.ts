@@ -285,9 +285,35 @@ export function tryStartBakeFromStand(state: FarmState, events: SimEvent[]): boo
     state.bakery.display,
     displayCap(state.bakery.upgrades),
     batchSize(state.bakery.upgrades),
+    truckBakeNeed(state),
   )
   if (!recipe) return false
   return startBake(state, recipe, events)
+}
+
+/** Remaining baked goods the active truck still needs after case, oven, and baker stock. */
+export function truckBakeNeed(state: FarmState): Partial<Record<RecipeId, number>> {
+  const need: Partial<Record<RecipeId, number>> = {}
+  if (state.truck.phase !== 'parked' && state.truck.phase !== 'arriving') return need
+  for (const line of state.truck.order) {
+    if (line.kind !== 'baked' || !isRecipeId(line.id)) continue
+    need[line.id] = (need[line.id] ?? 0) + Math.max(0, line.need - line.got)
+  }
+  for (const id of RECIPE_IDS) {
+    if ((need[id] ?? 0) <= 0) continue
+    need[id] = Math.max(0, (need[id] ?? 0) - (state.bakery.display[id] ?? 0))
+  }
+  const oven = state.bakery.oven
+  if (oven.recipe && (need[oven.recipe] ?? 0) > 0) {
+    const coming = oven.ready > 0 ? oven.ready : batchSize(state.bakery.upgrades)
+    need[oven.recipe] = Math.max(0, (need[oven.recipe] ?? 0) - coming)
+  }
+  for (const baker of state.bakers) {
+    for (const recipe of baker.baked) {
+      if ((need[recipe] ?? 0) > 0) need[recipe] = Math.max(0, (need[recipe] ?? 0) - 1)
+    }
+  }
+  return need
 }
 
 export function sellBakedToCustomer(state: FarmState, events: SimEvent[], x: number, z: number): { recipe: RecipeId; value: number } | null {
@@ -388,7 +414,9 @@ function bakerJobValid(state: FarmState, baker: BakerState): boolean {
   if (job.kind === 'loadTruck') return state.truck.phase === 'parked' && truckNeedsLoad(state)
   if (job.kind === 'waitOven') return Boolean(state.bakery.oven.recipe) || state.bakery.oven.ready > 0
   if (job.kind === 'fetchBake' && job.recipe) {
-    if (baker.carry.length > 0) return true
+    if (state.bakery.oven.ready > 0) return false
+    if (baker.carry.length > 0) return ovenFree(state) || bakerHasIngredients(baker, job.recipe)
+    if (!ovenFree(state) || ovenClaimedByOther(state, baker)) return false
     return canBakerFetch(state, job.recipe)
   }
   return false
@@ -397,18 +425,39 @@ function bakerJobValid(state: FarmState, baker: BakerState): boolean {
 function pickBakerJob(state: FarmState, baker: BakerState): BakerJob {
   if (baker.baked.length > 0) return { kind: 'stockDisplay', recipe: baker.baked[0] ?? null }
   if (state.truck.phase === 'parked' && truckNeedsLoad(state)) return { kind: 'loadTruck', recipe: null }
-  if (state.bakery.oven.ready > 0) return { kind: 'waitOven', recipe: state.bakery.oven.recipe }
-  if (baker.carry.length > 0 && baker.job.recipe) return { kind: 'fetchBake', recipe: baker.job.recipe }
+  if (state.bakery.oven.ready > 0) {
+    if (baker.carry.length > 0) returnBakerCarry(state, baker)
+    return { kind: 'waitOven', recipe: state.bakery.oven.recipe }
+  }
+  if (baker.carry.length > 0 && baker.job.recipe && bakerHasIngredients(baker, baker.job.recipe)) {
+    return { kind: 'fetchBake', recipe: baker.job.recipe }
+  }
+  if (baker.carry.length > 0) returnBakerCarry(state, baker)
+  if (!ovenFree(state) || ovenClaimedByOther(state, baker)) return idleBakerJob()
   const recipe = pickBakeRecipe(
     state.bakery.recipes,
     standAfterCarry(state, baker),
     state.bakery.display,
     displayCap(state.bakery.upgrades),
     batchSize(state.bakery.upgrades),
+    truckBakeNeed(state),
   )
-  if (recipe && !state.bakery.oven.recipe) return { kind: 'fetchBake', recipe }
+  if (recipe) return { kind: 'fetchBake', recipe }
   if (state.bakery.oven.recipe) return { kind: 'waitOven', recipe: state.bakery.oven.recipe }
   return idleBakerJob()
+}
+
+function ovenFree(state: FarmState): boolean {
+  return !state.bakery.oven.recipe && state.bakery.oven.ready <= 0
+}
+
+function ovenClaimedByOther(state: FarmState, baker: BakerState): boolean {
+  return state.bakers.some((other) => other !== baker && other.job.kind === 'fetchBake')
+}
+
+function returnBakerCarry(state: FarmState, baker: BakerState): void {
+  for (const item of baker.carry) state.stand[item] += 1
+  baker.carry.length = 0
 }
 
 function bakerTarget(_state: FarmState, baker: BakerState): { x: number; z: number; arrive: number } | null {

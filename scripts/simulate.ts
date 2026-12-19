@@ -15,7 +15,7 @@ import {
   recipeRawValue,
   truckMaxLevel,
 } from '../src/game/bakery'
-import { orderFilled } from '../src/game/bakerySim'
+import { orderFilled, truckBakeNeed } from '../src/game/bakerySim'
 import {
   ADVERTISE_SPAWN,
   BOOT_SPEEDS,
@@ -1934,6 +1934,106 @@ function act3SaveMigration(): void {
   check(again.dock.upgrades.truckSize === 1, 'truck upgrades persist')
 }
 
+function truckPrioritizedBaking(): void {
+  const sim = act3ReadyFarm()
+  check(sim.buyBakery() && sim.buyDock(), 'priority bake opens bakery and dock')
+  for (const id of RECIPE_IDS) sim.state.bakery.recipes[id] = true
+  sim.state.stand = standOf({ hay: 20, corn: 20, flower: 12, berry: 16, egg: 12, milk: 10 })
+  sim.state.bakery.display = { cornbread: 0, berryTart: 0, sweetCustard: 0, countryPie: 0, harvestFeast: 0 }
+  sim.state.truck.phase = 'parked'
+  sim.state.truck.timer = 40
+  sim.state.truck.expressLeft = 20
+  sim.state.truck.order = [
+    { kind: 'baked', id: 'cornbread', need: 2, got: 0 },
+    { kind: 'baked', id: 'countryPie', need: 2, got: 0 },
+  ]
+  sim.state.customerTimer = 30
+  sim.state.customers = []
+  const need = truckBakeNeed(sim.state)
+  check((need.cornbread ?? 0) === 2 && (need.countryPie ?? 0) === 2, 'truck need counts unloaded baked lines')
+  sim.placePlayer(BAKERY_POINT.x, BAKERY_POINT.z)
+  sim.tick(0.05, 0, 0)
+  check(sim.state.bakery.oven.recipe === 'countryPie' || sim.state.bakery.oven.recipe === 'cornbread', 'the bakery bakes a truck-needed recipe instead of only Harvest Feast')
+  check(sim.state.bakery.oven.recipe !== 'harvestFeast', 'Harvest Feast waits while the truck still needs lower-tier goods')
+
+  sim.state.bakery.oven = { recipe: null, remaining: 0, duration: 0, ready: 0 }
+  sim.state.bakery.display.cornbread = 2
+  sim.state.bakery.display.countryPie = 0
+  const afterCase = truckBakeNeed(sim.state)
+  check((afterCase.cornbread ?? 0) === 0 && (afterCase.countryPie ?? 0) === 2, 'display stock covers a truck line before the next bake')
+  sim.placePlayer(BAKERY_POINT.x, BAKERY_POINT.z)
+  sim.tick(0.05, 0, 0)
+  check(sim.state.bakery.oven.recipe === 'countryPie', 'the next bake fills the remaining truck recipe')
+
+  sim.state.bakery.oven = { recipe: 'countryPie', remaining: 4, duration: 8, ready: 0 }
+  sim.state.bakery.display.countryPie = 1
+  const afterOven = truckBakeNeed(sim.state)
+  check((afterOven.countryPie ?? 0) === 0, 'an in-progress bake counts toward the truck order')
+
+  sim.state.bakery.oven = { recipe: null, remaining: 0, duration: 0, ready: 0 }
+  sim.state.bakery.display.cornbread = 0
+  sim.state.bakery.display.countryPie = 0
+  sim.state.truck.order = [{ kind: 'baked', id: 'cornbread', need: 2, got: 0 }]
+  sim.state.stand = standOf({ hay: 20, corn: 20, flower: 12, berry: 16, egg: 12, milk: 10 })
+  let bakedCornbread = false
+  let loaded = false
+  sim.state.truck.phase = 'parked'
+  sim.state.truck.timer = 40
+  sim.state.truck.expressLeft = 20
+  for (let i = 0; i < 25 * 60; i++) {
+    sim.state.customerTimer = 30
+    sim.state.customers = []
+    const line = sim.state.truck.order[0]
+    const stillNeed = line ? Math.max(0, line.need - line.got) : 0
+    if (sim.state.bakery.display.cornbread < stillNeed) sim.placePlayer(BAKERY_POINT.x, BAKERY_POINT.z)
+    else sim.placePlayer(DOCK_POINT.x, DOCK_POINT.z)
+    if (sim.state.stand.corn < 4) sim.state.stand.corn = 12
+    if (sim.state.stand.egg < 2) sim.state.stand.egg = 8
+    sim.tick(1 / 60, 0, 0)
+    if (sim.state.bakery.oven.recipe === 'cornbread' || sim.state.bakery.display.cornbread > 0) bakedCornbread = true
+    if (line && line.got >= line.need) loaded = true
+    if (loaded) break
+  }
+  check(bakedCornbread, 'a parked cornbread order causes the bakery to bake cornbread')
+  check(loaded, 'the truck loads the cornbread the bakery baked for it')
+}
+
+function bakersDoNotHoardIngredients(): void {
+  const sim = act3ReadyFarm()
+  check(sim.buyBakery(), 'hoard test buys the bakery')
+  sim.state.coins = 40_000
+  sim.buyBakeryUpgrade('bakers')
+  sim.buyBakeryUpgrade('bakers')
+  sim.buyBakeryUpgrade('bakers')
+  check(sim.state.bakers.length === 3, 'hoard test hires three bakers')
+  for (const id of RECIPE_IDS) sim.state.bakery.recipes[id] = true
+  sim.state.stand = standOf({ corn: 20, flower: 8, berry: 16, egg: 12, milk: 10 })
+  sim.state.bakery.oven = { recipe: 'harvestFeast', remaining: 6, duration: 8, ready: 0 }
+  sim.state.customerTimer = 30
+  sim.state.customers = []
+  const cornBefore = sim.state.stand.corn
+  const eggBefore = sim.state.stand.egg
+  for (let i = 0; i < 4 * 60; i++) sim.tick(1 / 60, 0, 0)
+  const carrying = sim.state.bakers.filter((baker) => baker.carry.length > 0).length
+  const fetching = sim.state.bakers.filter((baker) => baker.job.kind === 'fetchBake').length
+  check(carrying === 0, 'idle bakers do not pull ingredients while the oven is busy')
+  check(fetching === 0, 'no baker claims a fetch job while the oven is busy')
+  check(sim.state.stand.corn === cornBefore && sim.state.stand.egg === eggBefore, 'the stand keeps its ingredients while the oven is busy')
+
+  sim.state.bakery.oven = { recipe: null, remaining: 0, duration: 0, ready: 0 }
+  sim.state.stand = standOf({ corn: 20, flower: 8, berry: 16, egg: 12, milk: 10 })
+  let maxFetch = 0
+  let maxCarry = 0
+  for (let i = 0; i < 6 * 60; i++) {
+    sim.tick(1 / 60, 0, 0)
+    maxFetch = Math.max(maxFetch, sim.state.bakers.filter((baker) => baker.job.kind === 'fetchBake').length)
+    maxCarry = Math.max(maxCarry, sim.state.bakers.filter((baker) => baker.carry.length > 0).length)
+    if (sim.state.bakery.oven.recipe) break
+  }
+  check(maxFetch <= 1, 'only one baker fetches ingredients for the idle oven')
+  check(maxCarry <= 1, 'only one baker carries a bake set at a time')
+}
+
 function act3PlaythroughHasNoDeadlock(): void {
   const sim = act3ReadyFarm()
   sim.state.coins = 120_000
@@ -2005,6 +2105,8 @@ bakeryBakingAndSales()
 bakersWorkAndStayClear()
 deliveryTruckLifecycle()
 act3SaveMigration()
+truckPrioritizedBaking()
+bakersDoNotHoardIngredients()
 act3PlaythroughHasNoDeadlock()
 saving()
 dayOnTheFarm()

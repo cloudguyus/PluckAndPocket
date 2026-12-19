@@ -247,7 +247,7 @@ export type SimEvent =
   | { type: 'coin'; x: number; z: number; value: number }
   | { type: 'bank'; x: number; z: number; value: number }
   | { type: 'unlock'; plot: PlotId; x: number; z: number }
-  | { type: 'upgrade'; id: UpgradeId }
+  | { type: 'upgrade'; id: UpgradeId | BakeryUpgradeId | TruckUpgradeId }
   | { type: 'pay'; x: number; z: number }
   | { type: 'ready'; x: number; z: number; item: ItemId }
   | { type: 'expand' }
@@ -415,7 +415,7 @@ export class FarmSim {
     if (next === null) return false
     this.state.coins = next
     syncBakers(this.state)
-    this.events.push({ type: 'upgrade', id: 'farmhands' })
+    this.events.push({ type: 'upgrade', id })
     return true
   }
 
@@ -431,7 +431,7 @@ export class FarmSim {
     const next = applyTruckUpgrade(this.state.dock.unlocked, this.state.dock.upgrades, this.state.coins, id)
     if (next === null) return false
     this.state.coins = next
-    this.events.push({ type: 'upgrade', id: 'advertise' })
+    this.events.push({ type: 'upgrade', id })
     return true
   }
 
@@ -507,7 +507,7 @@ export function applyDoubleFarm(state: FarmState): void {
 }
 
 export function ensureFarmLayout(state: FarmState): void {
-    if (!state.farmDoubled) {
+  if (!state.farmDoubled) {
     state.crops = state.crops.filter((crop) => CROPS.some((spot) => spot.id === crop.id))
     state.animals = state.animals.filter((animal) => ANIMALS.some((spot) => spot.id === animal.id))
     for (const id of EXPAND_PLOT_IDS) {
