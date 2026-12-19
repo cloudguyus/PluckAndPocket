@@ -41,6 +41,7 @@ import {
   ensureFarmLayout,
   freshState,
   syncHelpers,
+  unstickFarmActors,
   type AnimalState,
   type CoinState,
   type CropState,
@@ -314,6 +315,7 @@ export function fromSave(raw: unknown): FarmState {
     state.bakery.recipes.cornbread = true
   }
   if (!state.dock.unlocked) state.truck = freshTruck()
+  unstickFarmActors(state)
   return state
 }
 

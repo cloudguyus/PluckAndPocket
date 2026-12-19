@@ -49,7 +49,7 @@ import {
   standCap,
   upgradeCosts,
 } from '../src/game/economy'
-import { BAKERY_BODY, BAKERY_PAD, BAKERY_POINT, BOARD, BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, DOCK_PAD, DOCK_POINT, FEEDERS, PADS, PLAYER_SPAWN, STAND_BODY, STAND_POINT, STARTER_COINS, customerSlot } from '../src/game/layout'
+import { BAKERY_BODY, BAKERY_PAD, BAKERY_POINT, BOARD, BOUNDS, BOUNDS_DOUBLED, COOP_BODY, COOP_BODY_NORTH, CUSTOMER_ROAD, DOCK_BODY, DOCK_PAD, DOCK_POINT, FEEDERS, PADS, PLAYER_SPAWN, SCARECROW, STAND_BODY, STAND_POINT, STARTER_COINS, customerSlot, obstaclesFor } from '../src/game/layout'
 import {
   FarmSim,
   TUNE,
@@ -60,6 +60,8 @@ import {
   doubleFarmBlock,
   farmBounds,
   festivalBlock,
+  pushOutOfObstacles,
+  slide,
   syncHelpers,
   wealth,
   type CustomerState,
@@ -1704,6 +1706,137 @@ function bakeryEconomyAndUnlocks(): void {
   check(pad.state.dock.unlocked, 'the dock pad opens the loading dock')
 }
 
+function padEdgeToward(pad: { x: number; z: number }, body: { x: number; z: number }): { x: number; z: number } {
+  const dx = body.x - pad.x
+  const dz = body.z - pad.z
+  const dist = Math.hypot(dx, dz) || 1
+  const reach = TUNE.padRadius - 0.02
+  return { x: pad.x + (dx / dist) * reach, z: pad.z + (dz / dist) * reach }
+}
+
+function clearOfObstacles(sim: FarmSim, x: number, z: number, radius: number): boolean {
+  const obstacles = obstaclesFor({
+    coop: sim.state.plots.coop.unlocked,
+    coop2: sim.state.plots.coop2.unlocked,
+    bakery: sim.state.bakery.unlocked,
+    dock: sim.state.dock.unlocked,
+  })
+  return obstacles.every((obstacle) => Math.hypot(x - obstacle.x, z - obstacle.z) + 1e-6 >= obstacle.r + radius)
+}
+
+function canWalkAway(sim: FarmSim, everyDirection: boolean): boolean {
+  const startX = sim.state.player.x
+  const startZ = sim.state.player.z
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ] as const
+  let movedDirs = 0
+  for (const [ix, iz] of dirs) {
+    sim.placePlayer(startX, startZ)
+    steps(sim, 0.45, ix, iz, 1 / 60)
+    const traveled = Math.hypot(sim.state.player.x - startX, sim.state.player.z - startZ)
+    if (!clearOfObstacles(sim, sim.state.player.x, sim.state.player.z, TUNE.playerRadius)) return false
+    if (traveled >= 0.2) movedDirs += 1
+    else if (everyDirection) return false
+  }
+  sim.placePlayer(startX, startZ)
+  return everyDirection ? movedDirs === dirs.length : movedDirs > 0
+}
+
+function buildingUnlockDoesNotTrap(): void {
+  const bakery = act3ReadyFarm()
+  const bakeryEdge = padEdgeToward(BAKERY_PAD, BAKERY_BODY)
+  bakery.placePlayer(bakeryEdge.x, bakeryEdge.z)
+  bakery.state.player.movedOnce = true
+  bakery.state.coins = BAKERY_COST
+  steps(bakery, BAKERY_COST / TUNE.payPerSecond + 0.3)
+  check(bakery.state.bakery.unlocked, 'standing on the bakery pad still buys the bakery')
+  check(clearOfObstacles(bakery, bakery.state.player.x, bakery.state.player.z, TUNE.playerRadius), 'buying the bakery leaves the farmer clear of every obstacle')
+  check(canWalkAway(bakery, true), 'the farmer can walk away after buying the bakery from the building-facing pad edge')
+
+  const dock = act3ReadyFarm()
+  const dockEdge = padEdgeToward(DOCK_PAD, DOCK_BODY)
+  dock.placePlayer(dockEdge.x, dockEdge.z)
+  dock.state.player.movedOnce = true
+  dock.state.coins = DOCK_COST
+  steps(dock, DOCK_COST / TUNE.payPerSecond + 0.3)
+  check(dock.state.dock.unlocked, 'standing on the dock pad still buys the loading dock')
+  check(clearOfObstacles(dock, dock.state.player.x, dock.state.player.z, TUNE.playerRadius), 'buying the dock leaves the farmer clear of every obstacle')
+  check(canWalkAway(dock, true), 'the farmer can walk away after buying the dock from the building-facing pad edge')
+}
+
+function stuckSaveFreesOnLoad(): void {
+  const sim = act3ReadyFarm()
+  check(sim.buyBakery() && sim.buyDock(), 'stuck-save setup opens the bakery and dock')
+  sim.state.coins = 4321
+  sim.state.bakery.display.cornbread = 4
+  sim.state.stats.harvested = 77
+  sim.state.player.x = BAKERY_BODY.x - 0.2
+  sim.state.player.z = BAKERY_BODY.z + 0.15
+  sim.state.player.movedOnce = true
+  const store = memory()
+  writeState(sim.state, store)
+  const loaded = loadState(store)
+  check(loaded.bakery.unlocked && loaded.dock.unlocked, 'the stuck save keeps the bakery and dock open')
+  check(loaded.coins === 4321 && loaded.bakery.display.cornbread === 4 && loaded.stats.harvested === 77, 'the stuck save keeps coins, display stock, and harvest progress')
+  check(clearOfObstacles(new FarmSim(loaded), loaded.player.x, loaded.player.z, TUNE.playerRadius), 'loading a save trapped in the bakery pushes the farmer clear')
+  const play = new FarmSim(loaded)
+  check(canWalkAway(play, false), 'a farmer freed from a stuck bakery save can walk away')
+}
+
+function slideEscapesOverlap(): void {
+  const obstacles = obstaclesFor({ coop: true, bakery: true, dock: true })
+  const bounds = BOUNDS_DOUBLED
+  const trapped = { x: BAKERY_BODY.x, z: BAKERY_BODY.z }
+  check(Math.hypot(trapped.x - BAKERY_BODY.x, trapped.z - BAKERY_BODY.z) < BAKERY_BODY.r + TUNE.playerRadius, 'the slide escape test starts inside the bakery')
+  const pushed = pushOutOfObstacles(trapped.x, trapped.z, TUNE.playerRadius, obstacles, bounds)
+  check(Math.hypot(pushed.x - BAKERY_BODY.x, pushed.z - BAKERY_BODY.z) + 1e-6 >= BAKERY_BODY.r + TUNE.playerRadius, 'pushOutOfObstacles clears an exact-center bakery overlap')
+  const moved = slide(trapped.x, trapped.z, 0.12, 0, TUNE.playerRadius, obstacles, bounds)
+  check(Math.hypot(moved.x - trapped.x, moved.z - trapped.z) > 0.05, 'slide moves a farmer who starts inside the bakery')
+  check(obstacles.every((obstacle) => Math.hypot(moved.x - obstacle.x, moved.z - obstacle.z) + 1e-6 >= obstacle.r + TUNE.playerRadius), 'slide leaves the farmer clear of obstacles after starting inside one')
+}
+
+function layoutClearance(): void {
+  const pads: { name: string; x: number; z: number }[] = [
+    { name: 'bakery', ...BAKERY_PAD },
+    { name: 'dock', ...DOCK_PAD },
+    ...Object.entries(PADS).map(([name, pad]) => ({ name, ...pad })),
+  ]
+  const obstacles = [
+    { name: 'stand', ...STAND_BODY },
+    { name: 'board', x: BOARD.x, z: BOARD.z, r: BOARD.r },
+    { name: 'scarecrow', ...SCARECROW },
+    { name: 'coop', ...COOP_BODY },
+    { name: 'north coop', ...COOP_BODY_NORTH },
+    { name: 'bakery', ...BAKERY_BODY },
+    { name: 'dock', ...DOCK_BODY },
+  ]
+  for (const pad of pads) {
+    for (const obstacle of obstacles) {
+      const dist = Math.hypot(pad.x - obstacle.x, pad.z - obstacle.z)
+      const need = obstacle.r + TUNE.playerRadius + TUNE.padRadius
+      check(dist + 1e-6 >= need, `${pad.name} pad stays clear of the ${obstacle.name} (${dist.toFixed(3)} >= ${need.toFixed(3)})`)
+    }
+    check(pad.x >= BOUNDS.minX && pad.x <= BOUNDS.maxX, `${pad.name} pad stays inside the east-west yard`)
+    const north = pad.name.endsWith('2')
+    const maxZ = north ? BOUNDS_DOUBLED.maxZ : BOUNDS.maxZ
+    check(pad.z >= BOUNDS.minZ && pad.z <= maxZ, `${pad.name} pad stays inside the north-south yard`)
+  }
+  for (let i = 0; i < pads.length; i++) {
+    for (let j = i + 1; j < pads.length; j++) {
+      const dist = Math.hypot(pads[i].x - pads[j].x, pads[i].z - pads[j].z)
+      check(dist + 1e-6 >= TUNE.padRadius * 2, `${pads[i].name} pad does not overlap the ${pads[j].name} pad`)
+    }
+  }
+  check(Math.hypot(BAKERY_POINT.x - BAKERY_BODY.x, BAKERY_POINT.z - BAKERY_BODY.z) >= BAKERY_BODY.r + TUNE.playerRadius, 'the bakery walk-up point sits outside the bakery body')
+  check(Math.hypot(DOCK_POINT.x - DOCK_BODY.x, DOCK_POINT.z - DOCK_BODY.z) >= DOCK_BODY.r + TUNE.playerRadius, 'the dock walk-up point sits outside the dock body')
+  check(Math.hypot(BAKERY_BODY.x - STAND_BODY.x, BAKERY_BODY.z - STAND_BODY.z) >= 4.2, 'the bakery sits farther from the stand')
+  check(Math.hypot(DOCK_BODY.x - STAND_BODY.x, DOCK_BODY.z - STAND_BODY.z) >= 4.5, 'the dock keeps a clear aisle from the stand')
+}
+
 function bakeryBakingAndSales(): void {
   const sim = act3ReadyFarm()
   check(sim.buyBakery(), 'bake test buys the bakery')
@@ -2153,6 +2286,10 @@ advertiseThroughputAndClearance()
 doubleTheFarmGate()
 winCondition()
 bakeryEconomyAndUnlocks()
+buildingUnlockDoesNotTrap()
+stuckSaveFreesOnLoad()
+slideEscapesOverlap()
+layoutClearance()
 bakeryBakingAndSales()
 bakersWorkAndStayClear()
 deliveryTruckLifecycle()
