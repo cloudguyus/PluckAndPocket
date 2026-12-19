@@ -21,11 +21,11 @@ import {
   helperActionInterval,
   helperMoveSpeed,
   moveSpeed,
+  pickCustomerBasket,
   productOf,
   spawnInterval,
   standCap,
   standCount,
-  topStock,
   upgradesMaxed,
   type UpgradeLevels,
 } from './economy'
@@ -990,12 +990,21 @@ function customers(state: FarmState, events: SimEvent[], dt: number): void {
         customer.yaw = lerpAngle(customer.yaw, 0, 1 - Math.exp(-10 * dt))
       }
       if (customer.wait <= 0) {
-        const item = topStock(state.stand)
-        if (item) {
-          state.stand[item] -= 1
-          state.stats.sold += 1
-          const value = SELL[item]
-          events.push({ type: 'buy', x: customer.x, z: customer.z, item, value })
+        const basket = pickCustomerBasket(state.stand)
+        if (basket.length > 0) {
+          let value = 0
+          for (const item of basket) {
+            state.stand[item] -= 1
+            value += SELL[item]
+          }
+          state.stats.sold += basket.length
+          events.push({
+            type: 'buy',
+            x: customer.x,
+            z: customer.z,
+            item: basket[0],
+            value,
+          })
           payoutSale(state, events, value)
         }
         customer.phase = 'leave'

@@ -50,8 +50,11 @@ export const FEED_NEED: Record<AnimalKind, number> = {
   cow: 2,
 }
 
-/** Highest price first. Customers buy this order. */
+/** Highest price first. */
 export const SELL_PRIORITY: readonly ItemId[] = ['milk', 'egg', 'flower', 'berry', 'corn', 'hay']
+
+/** When fewer than 5 product types are stocked, a customer fills the basket to this many items. */
+export const MIN_CUSTOMER_BASKET = 5
 
 export interface PlotInfo {
   name: string
@@ -265,6 +268,52 @@ export function topStock(stand: Record<ItemId, number>): ItemId | null {
     if ((stand[id] ?? 0) > 0) return id
   }
   return null
+}
+
+/**
+ * One checkout basket from the stand.
+ * Takes 1 of every product type in stock. If fewer than 5 types are available,
+ * keeps taking the highest remaining stock (ITEM_IDS order on ties) until the
+ * basket holds 5 items or the stand is empty.
+ */
+export function pickCustomerBasket(stand: Record<ItemId, number>): ItemId[] {
+  const left = emptyStand()
+  for (const id of ITEM_IDS) left[id] = stand[id] ?? 0
+  const basket: ItemId[] = []
+  let types = 0
+  for (const id of ITEM_IDS) {
+    if (left[id] <= 0) continue
+    types += 1
+    left[id] -= 1
+    basket.push(id)
+  }
+  if (types >= MIN_CUSTOMER_BASKET) return basket
+  while (basket.length < MIN_CUSTOMER_BASKET) {
+    const next = fullestStock(left)
+    if (!next) break
+    left[next] -= 1
+    basket.push(next)
+  }
+  return basket
+}
+
+export function basketValue(basket: readonly ItemId[]): number {
+  let value = 0
+  for (const item of basket) value += SELL[item]
+  return value
+}
+
+function fullestStock(stand: Record<ItemId, number>): ItemId | null {
+  let best: ItemId | null = null
+  let bestCount = 0
+  for (const id of ITEM_IDS) {
+    const count = stand[id] ?? 0
+    if (count > bestCount) {
+      best = id
+      bestCount = count
+    }
+  }
+  return best
 }
 
 export function standCount(stand: Record<ItemId, number>): number {
