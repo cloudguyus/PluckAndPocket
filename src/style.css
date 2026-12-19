@@ -169,6 +169,25 @@ button:focus-visible {
   max-width: 68vw;
 }
 
+.toast {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: calc(118px + env(safe-area-inset-top));
+  margin: 0 auto;
+  max-width: 420px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(255, 248, 238, 0.96);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 1.35;
+  text-align: center;
+  box-shadow: 0 10px 24px rgba(20, 40, 16, 0.2);
+  z-index: 4;
+}
+
 .hud-side {
   display: flex;
   gap: 8px;
@@ -258,6 +277,11 @@ button:focus-visible {
   justify-content: space-between;
   align-items: center;
   gap: 12px;
+  position: sticky;
+  top: 0;
+  background: var(--cream);
+  z-index: 1;
+  padding-bottom: 4px;
 }
 
 .sheet h2 {
@@ -284,6 +308,34 @@ button:focus-visible {
   margin: 8px 0 0;
   font-weight: 800;
 }
+
+.shop-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 12px;
+  position: sticky;
+  top: 48px;
+  background: var(--cream);
+  z-index: 1;
+  padding: 4px 0 8px;
+}
+
+.shop-tab {
+  min-height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--cream-2);
+  color: var(--ink);
+  font-weight: 800;
+}
+
+.shop-tab.is-on {
+  background: #fff6df;
+  border-color: #d7b56a;
+}
+
+.shop-tab:disabled { opacity: 0.45; }
 
 .shop-list, .stack {
   display: grid;

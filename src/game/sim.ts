@@ -1,4 +1,31 @@
 import {
+  BAKERY_COST,
+  DOCK_COST,
+  FESTIVAL_COST,
+  RECIPES,
+  applyBakeryUpgrade,
+  applyTruckUpgrade,
+  bakeryUpgradesMaxed,
+  displayCount,
+  recipesMaxed,
+  truckUpgradesMaxed,
+} from './bakery'
+import {
+  bakeryBlocks,
+  freshBakery,
+  freshDock,
+  freshTruck,
+  sellBakedToCustomer,
+  syncBakers,
+  tickBakery,
+  tickTruck,
+  truckParked,
+  type BakerState,
+  type BakeryState,
+  type DockState,
+  type TruckState,
+} from './bakerySim'
+import {
   DOUBLE_FARM_COST,
   FEED_NEED,
   GROW_SECONDS,
@@ -33,11 +60,13 @@ import {
 import {
   ANIMALS,
   ANIMALS_NORTH,
+  BAKERY_PAD,
   COIN_SPILL,
   CROPS,
   CROPS_NORTH,
   CUSTOMER_ROAD,
   CUSTOMER_SPAWN_Z,
+  DOCK_PAD,
   FEEDERS,
   HELPER_HOMES,
   PADS,
@@ -45,9 +74,9 @@ import {
   STAND_BODY,
   STAND_POINT,
   STARTER_COINS,
+  TRUCK_BODY,
   boundsOf,
   customerSlot,
-  obstaclesFor,
   type FarmBounds,
   type Obstacle,
 } from './layout'
@@ -56,11 +85,16 @@ import {
   EXPAND_PLOT_IDS,
   ITEM_IDS,
   PLOT_IDS,
+  RECIPE_IDS,
   isAnimalPlot,
   isCropPlot,
   type AnimalKind,
+  type BakeryUpgradeId,
+  type GoodId,
   type ItemId,
   type PlotId,
+  type RecipeId,
+  type TruckUpgradeId,
   type UpgradeId,
 } from './types'
 
@@ -176,6 +210,12 @@ export interface FarmState {
   nextId: number
   farmDoubled: boolean
   won: boolean
+  act3Open: boolean
+  act3Announced: boolean
+  bakery: BakeryState
+  dock: DockState
+  truck: TruckState
+  bakers: BakerState[]
   player: {
     x: number
     z: number
@@ -203,7 +243,7 @@ export type SimEvent =
   | { type: 'stock'; x: number; z: number; item: ItemId }
   | { type: 'feed'; x: number; z: number; item: ItemId }
   | { type: 'pickup'; x: number; z: number; item: ItemId; animalId: string }
-  | { type: 'buy'; x: number; z: number; item: ItemId; value: number }
+  | { type: 'buy'; x: number; z: number; item: GoodId; value: number }
   | { type: 'coin'; x: number; z: number; value: number }
   | { type: 'bank'; x: number; z: number; value: number }
   | { type: 'unlock'; plot: PlotId; x: number; z: number }
@@ -211,6 +251,20 @@ export type SimEvent =
   | { type: 'pay'; x: number; z: number }
   | { type: 'ready'; x: number; z: number; item: ItemId }
   | { type: 'expand' }
+  | { type: 'act3' }
+  | { type: 'bakery' }
+  | { type: 'dock' }
+  | { type: 'recipe'; id: RecipeId }
+  | { type: 'bakeStart'; recipe: RecipeId }
+  | { type: 'bakeDone'; recipe: RecipeId }
+  | { type: 'stockBake'; recipe: RecipeId }
+  | { type: 'truckArrive' }
+  | { type: 'truckPark' }
+  | { type: 'truckLoad'; id: ItemId | RecipeId }
+  | { type: 'truckDone'; value: number; express: boolean }
+  | { type: 'truckTimeout'; value: number; express: boolean }
+  | { type: 'truckLeave' }
+  | { type: 'festival' }
   | { type: 'win' }
 
 const EVENT_CAP = 80
@@ -246,6 +300,12 @@ export function freshState(): FarmState {
     nextId: 1,
     farmDoubled: false,
     won: false,
+    act3Open: false,
+    act3Announced: false,
+    bakery: freshBakery(),
+    dock: freshDock(),
+    truck: freshTruck(),
+    bakers: [],
     player: {
       x: PLAYER_SPAWN.x,
       z: PLAYER_SPAWN.z,
@@ -289,6 +349,7 @@ export class FarmSim {
   constructor(state?: FarmState) {
     this.state = state ?? freshState()
     ensureFarmLayout(this.state)
+    maybeOpenAct3(this.state, this.events)
   }
 
   placePlayer(x: number, z: number): void {
@@ -300,15 +361,18 @@ export class FarmSim {
     if (!(dt > 0)) return
     const state = this.state
     syncHelpers(state)
+    syncBakers(state)
     grow(state, dt)
     animals(state, this.events, dt)
     movePlayer(state, intentX, intentZ, dt)
     playerActions(state, this.events, dt)
     helpers(state, this.events, dt)
+    tickBakery(state, this.events, dt)
+    tickTruck(state, this.events, dt)
     customers(state, this.events, dt)
     coins(state, this.events, dt)
     if (autoBankOn(state.upgrades)) sweepStandCoins(state, this.events)
-    maybeWin(state, this.events)
+    maybeOpenAct3(state, this.events)
     if (this.events.length > EVENT_CAP) this.events.splice(0, this.events.length - EVENT_CAP)
   }
 
@@ -325,7 +389,59 @@ export class FarmSim {
     syncHelpers(this.state)
     this.events.push({ type: 'upgrade', id })
     if (id === 'autoBank') sweepStandCoins(this.state, this.events)
-    maybeWin(this.state, this.events)
+    return true
+  }
+
+  buyBakery(): boolean {
+    if (!this.state.act3Open || this.state.bakery.unlocked) return false
+    if (this.state.coins < BAKERY_COST) return false
+    this.state.coins -= BAKERY_COST
+    unlockBakery(this.state, this.events)
+    return true
+  }
+
+  buyRecipe(id: RecipeId): boolean {
+    if (!this.state.bakery.unlocked || this.state.bakery.recipes[id]) return false
+    const cost = RECIPES[id].unlockCost
+    if (cost <= 0 || this.state.coins < cost) return false
+    this.state.coins -= cost
+    this.state.bakery.recipes[id] = true
+    this.events.push({ type: 'recipe', id })
+    return true
+  }
+
+  buyBakeryUpgrade(id: BakeryUpgradeId): boolean {
+    const next = applyBakeryUpgrade(this.state.bakery.unlocked, this.state.bakery.upgrades, this.state.coins, id)
+    if (next === null) return false
+    this.state.coins = next
+    syncBakers(this.state)
+    this.events.push({ type: 'upgrade', id: 'farmhands' })
+    return true
+  }
+
+  buyDock(): boolean {
+    if (!this.state.act3Open || this.state.dock.unlocked) return false
+    if (this.state.coins < DOCK_COST) return false
+    this.state.coins -= DOCK_COST
+    unlockDock(this.state, this.events)
+    return true
+  }
+
+  buyTruckUpgrade(id: TruckUpgradeId): boolean {
+    const next = applyTruckUpgrade(this.state.dock.unlocked, this.state.dock.upgrades, this.state.coins, id)
+    if (next === null) return false
+    this.state.coins = next
+    this.events.push({ type: 'upgrade', id: 'advertise' })
+    return true
+  }
+
+  buyFestival(): boolean {
+    const gate = festivalBlock(this.state)
+    if (!gate.ok) return false
+    this.state.coins -= FESTIVAL_COST
+    this.state.won = true
+    this.events.push({ type: 'festival' })
+    this.events.push({ type: 'win' })
     return true
   }
 
@@ -338,7 +454,8 @@ export class FarmSim {
   }
 
   checkWin(): boolean {
-    return maybeWin(this.state, this.events)
+    maybeOpenAct3(this.state, this.events)
+    return this.state.won
   }
 }
 
@@ -361,6 +478,12 @@ export function applyDoubleFarm(state: FarmState): void {
   state.nextId = fresh.nextId
   state.farmDoubled = true
   state.won = false
+  state.act3Open = false
+  state.act3Announced = false
+  state.bakery = freshBakery()
+  state.dock = freshDock()
+  state.truck = freshTruck()
+  state.bakers = []
   state.player = {
     x: PLAYER_SPAWN.x,
     z: PLAYER_SPAWN.z,
@@ -384,13 +507,14 @@ export function applyDoubleFarm(state: FarmState): void {
 }
 
 export function ensureFarmLayout(state: FarmState): void {
-  if (!state.farmDoubled) {
+    if (!state.farmDoubled) {
     state.crops = state.crops.filter((crop) => CROPS.some((spot) => spot.id === crop.id))
     state.animals = state.animals.filter((animal) => ANIMALS.some((spot) => spot.id === animal.id))
     for (const id of EXPAND_PLOT_IDS) {
       state.plots[id].unlocked = false
       state.plots[id].paid = 0
     }
+    state.act3Open = false
     return
   }
   for (const spot of CROPS_NORTH) {
@@ -403,15 +527,50 @@ export function ensureFarmLayout(state: FarmState): void {
   }
 }
 
-export function canWin(state: FarmState): boolean {
-  return state.farmDoubled && allPlotsOpen(state.plots) && upgradesMaxed(state.upgrades)
+export function act3Ready(state: FarmState): boolean {
+  return state.farmDoubled && allPlotsOpen(state.plots)
 }
 
-export function maybeWin(state: FarmState, events: SimEvent[]): boolean {
-  if (state.won || !canWin(state)) return false
-  state.won = true
-  events.push({ type: 'win' })
+export function maybeOpenAct3(state: FarmState, events: SimEvent[]): boolean {
+  if (!act3Ready(state)) return false
+  state.act3Open = true
+  if (state.act3Announced) return false
+  state.act3Announced = true
+  events.push({ type: 'act3' })
   return true
+}
+
+export function canWin(state: FarmState): boolean {
+  return festivalBlock(state).ok
+}
+
+export function festivalBlock(state: FarmState): { ok: boolean; reason: string } {
+  if (state.won) return { ok: false, reason: 'Festival already held' }
+  if (!state.farmDoubled) return { ok: false, reason: 'Double the farm first' }
+  if (!allPlotsOpen(state.plots)) return { ok: false, reason: 'Open every plot and pen' }
+  if (!upgradesMaxed(state.upgrades)) return { ok: false, reason: 'Max every farm upgrade' }
+  if (!state.bakery.unlocked) return { ok: false, reason: 'Open the Bakery' }
+  if (!recipesMaxed(state.bakery.recipes)) return { ok: false, reason: 'Unlock every recipe' }
+  if (!bakeryUpgradesMaxed(state.bakery.upgrades)) return { ok: false, reason: 'Max every bakery upgrade' }
+  if (!state.dock.unlocked) return { ok: false, reason: 'Open the Loading Dock' }
+  if (!truckUpgradesMaxed(state.dock.upgrades)) return { ok: false, reason: 'Max every truck upgrade' }
+  if (state.coins < FESTIVAL_COST) return { ok: false, reason: 'Need 25,000 coins' }
+  return { ok: true, reason: 'Grand Harvest Festival' }
+}
+
+export function unlockBakery(state: FarmState, events: SimEvent[]): void {
+  state.bakery.unlocked = true
+  state.bakery.paid = BAKERY_COST
+  state.bakery.recipes.cornbread = true
+  syncBakers(state)
+  events.push({ type: 'bakery' })
+}
+
+export function unlockDock(state: FarmState, events: SimEvent[]): void {
+  state.dock.unlocked = true
+  state.dock.paid = DOCK_COST
+  state.truck = freshTruck()
+  events.push({ type: 'dock' })
 }
 
 export function farmBounds(state: FarmState): FarmBounds {
@@ -982,11 +1141,12 @@ function idleOrHome(
 }
 
 function customers(state: FarmState, events: SimEvent[], dt: number): void {
-  const stocked = standCount(state.stand) > 0
+  const stocked = standCount(state.stand) > 0 || displayCount(state.bakery.display) > 0
   if (stocked) state.customerTimer -= dt
   if (stocked && state.customerTimer <= 0 && state.customers.length < customerCap(state.upgrades)) {
     state.customerTimer = spawnInterval(state.upgrades)
-    const side = nextRand(state) < 0.5 ? -1 : 1
+    const truckBusy = truckParked(state)
+    const side = truckBusy ? 1 : nextRand(state) < 0.5 ? -1 : 1
     let x = side * (4.7 + nextRand(state) * 0.8)
     for (let guard = 0; guard < 4; guard++) {
       const crowded = state.customers.some((other) => Math.hypot(other.x - x, other.z - CUSTOMER_SPAWN_Z) < 0.7)
@@ -1032,18 +1192,26 @@ function customers(state: FarmState, events: SimEvent[], dt: number): void {
       }
       if (customer.wait <= 0) {
         const basket = pickCustomerBasket(state.stand)
+        let value = 0
+        let soldItem: GoodId | null = basket[0] ?? null
         if (basket.length > 0) {
-          let value = 0
           for (const item of basket) {
             state.stand[item] -= 1
             value += SELL[item]
           }
           state.stats.sold += basket.length
+        }
+        const bakedPay = sellBakedToCustomer(state, events, customer.x, customer.z)
+        if (bakedPay) {
+          value += bakedPay.value
+          if (!soldItem) soldItem = bakedPay.recipe
+        }
+        if (value > 0 && soldItem) {
           events.push({
             type: 'buy',
             x: customer.x,
             z: customer.z,
-            item: basket[0],
+            item: soldItem,
             value,
           })
           payoutSale(state, events, value)
@@ -1129,6 +1297,7 @@ function separateCustomers(state: FarmState): void {
   for (let pass = 0; pass < passes; pass++) {
     for (const customer of state.customers) {
       shoveCircle(customer, STAND_BODY.x, STAND_BODY.z, minStand, true)
+      if (truckParked(state)) shoveCircle(customer, state.truck.x, state.truck.z, TRUCK_BODY.r + radius + 0.04, true)
       clearPlayer(customer, state.player.x, state.player.z, minPlayer)
       clampCustomer(customer)
     }
@@ -1290,10 +1459,21 @@ function payPads(state: FarmState, events: SimEvent[], dt: number): void {
       best = id
     }
   }
-  if (!best) {
-    state.payAcc = 0
+  const bakeryPad = state.act3Open && !state.bakery.unlocked && Math.hypot(state.player.x - BAKERY_PAD.x, state.player.z - BAKERY_PAD.z) <= TUNE.padRadius
+  const dockPad = state.act3Open && !state.dock.unlocked && Math.hypot(state.player.x - DOCK_PAD.x, state.player.z - DOCK_PAD.z) <= TUNE.padRadius
+  if (!best && !bakeryPad && !dockPad) {
+    if (state.truck.phase !== 'parked') state.payAcc = 0
     return
   }
+  if (!best && bakeryPad) {
+    payBuildPad(state, events, dt, 'bakery')
+    return
+  }
+  if (!best && dockPad) {
+    payBuildPad(state, events, dt, 'dock')
+    return
+  }
+  if (!best) return
   const plot = state.plots[best]
   const cost = PLOTS[best].cost
   state.payAcc += TUNE.payPerSecond * dt
@@ -1309,6 +1489,26 @@ function payPads(state: FarmState, events: SimEvent[], dt: number): void {
     plot.unlocked = true
     plot.paid = cost
     events.push({ type: 'unlock', plot: best, x: PADS[best].x, z: PADS[best].z })
+    maybeOpenAct3(state, events)
+  }
+}
+
+function payBuildPad(state: FarmState, events: SimEvent[], dt: number, kind: 'bakery' | 'dock'): void {
+  const building = kind === 'bakery' ? state.bakery : state.dock
+  const cost = kind === 'bakery' ? BAKERY_COST : DOCK_COST
+  const pad = kind === 'bakery' ? BAKERY_PAD : DOCK_PAD
+  state.payAcc += TUNE.payPerSecond * dt
+  let paidAny = false
+  while (state.payAcc >= 1 && state.coins > 0 && building.paid < cost) {
+    state.payAcc -= 1
+    state.coins -= 1
+    building.paid += 1
+    paidAny = true
+  }
+  if (paidAny) events.push({ type: 'pay', x: pad.x, z: pad.z })
+  if (building.paid >= cost && !building.unlocked) {
+    if (kind === 'bakery') unlockBakery(state, events)
+    else unlockDock(state, events)
   }
 }
 
@@ -1591,7 +1791,7 @@ export function nextRand(state: FarmState): number {
 }
 
 function blocks(state: FarmState): Obstacle[] {
-  return obstaclesFor({ coop: state.plots.coop.unlocked, coop2: state.plots.coop2.unlocked })
+  return bakeryBlocks(state)
 }
 
 /** Axis slide. A step straight into a circle stops, so the farmer does not wobble. */
@@ -1646,11 +1846,14 @@ export function wealth(state: FarmState): number {
   }
   let stockValue = 0
   for (const id of ITEM_IDS) stockValue += state.stand[id] * SELL[id]
+  for (const id of RECIPE_IDS) stockValue += (state.bakery.display[id] ?? 0) * RECIPES[id].sell
   return state.coins + coinValueSum(state) + carryValue + stockValue
 }
 
 /** The pad the farmer is standing on, if it still needs coins. */
-export function activePad(state: FarmState): { id: Exclude<PlotId, 'home'>; paid: number; cost: number; near: boolean } | null {
+export function activePad(
+  state: FarmState,
+): { id: Exclude<PlotId, 'home'> | 'bakery' | 'dock'; paid: number; cost: number; near: boolean; name: string } | null {
   let best: Exclude<PlotId, 'home'> | null = null
   let bestD = 1.35
   for (const id of padPlots(state)) {
@@ -1662,9 +1865,21 @@ export function activePad(state: FarmState): { id: Exclude<PlotId, 'home'>; paid
       best = id
     }
   }
+  if (state.act3Open && !state.bakery.unlocked) {
+    const dist = Math.hypot(state.player.x - BAKERY_PAD.x, state.player.z - BAKERY_PAD.z)
+    if (dist < bestD) {
+      return { id: 'bakery', paid: state.bakery.paid, cost: BAKERY_COST, near: dist <= TUNE.padRadius, name: 'Bakery' }
+    }
+  }
+  if (state.act3Open && !state.dock.unlocked) {
+    const dist = Math.hypot(state.player.x - DOCK_PAD.x, state.player.z - DOCK_PAD.z)
+    if (dist < bestD) {
+      return { id: 'dock', paid: state.dock.paid, cost: DOCK_COST, near: dist <= TUNE.padRadius, name: 'Loading Dock' }
+    }
+  }
   if (!best) return null
   const cost = PLOTS[best].cost
-  return { id: best, paid: state.plots[best].paid, cost, near: bestD <= TUNE.padRadius }
+  return { id: best, paid: state.plots[best].paid, cost, near: bestD <= TUNE.padRadius, name: PLOTS[best].name }
 }
 
 export { carryCap, harvestRadius, moveSpeed, standCap, standCount }

@@ -27,6 +27,12 @@ export class Game {
     this.hud = new Hud(ui, {
       toggleMute: () => this.toggleMute(),
       buy: (id) => this.buy(id),
+      buyBakery: () => this.buyBakery(),
+      buyRecipe: (id) => this.buyRecipe(id),
+      buyBakeryUpgrade: (id) => this.buyBakeryUpgrade(id),
+      buyDock: () => this.buyDock(),
+      buyTruckUpgrade: (id) => this.buyTruckUpgrade(id),
+      buyFestival: () => this.buyFestival(),
       doubleFarm: () => this.doubleFarm(),
       reset: () => this.reset(),
       keepFarming: () => this.keepFarming(),
@@ -101,7 +107,15 @@ export class Game {
       else if (event.type === 'unlock') {
         this.sfx.unlockPlot()
         this.persist()
-      }       else if (event.type === 'upgrade' || event.type === 'expand') this.sfx.upgrade()
+      }       else if (event.type === 'upgrade' || event.type === 'expand' || event.type === 'bakery' || event.type === 'dock' || event.type === 'recipe') this.sfx.upgrade()
+      else if (event.type === 'act3') {
+        this.sfx.unlockPlot()
+        this.hud.showAct3Toast()
+        this.persist()
+      } else if (event.type === 'bakeStart' || event.type === 'bakeDone' || event.type === 'stockBake') this.sfx.bake()
+      else if (event.type === 'truckArrive' || event.type === 'truckPark') this.sfx.truck()
+      else if (event.type === 'truckLoad') this.sfx.stock()
+      else if (event.type === 'truckDone' || event.type === 'truckTimeout') this.sfx.truckDone()
       else if (event.type === 'win') {
         this.sfx.victory()
         this.hud.showWin()
@@ -125,6 +139,54 @@ export class Game {
 
   private buy(id: Parameters<FarmSim['buy']>[0]): void {
     if (!this.sim.buy(id)) return
+    this.sfx.unlock()
+    this.play(this.sim.drainEvents())
+    this.persist()
+    this.hud.sync(this.sim.state)
+  }
+
+  private buyBakery(): void {
+    if (!this.sim.buyBakery()) return
+    this.sfx.unlock()
+    this.play(this.sim.drainEvents())
+    this.persist()
+    this.hud.sync(this.sim.state)
+  }
+
+  private buyRecipe(id: Parameters<FarmSim['buyRecipe']>[0]): void {
+    if (!this.sim.buyRecipe(id)) return
+    this.sfx.unlock()
+    this.play(this.sim.drainEvents())
+    this.persist()
+    this.hud.sync(this.sim.state)
+  }
+
+  private buyBakeryUpgrade(id: Parameters<FarmSim['buyBakeryUpgrade']>[0]): void {
+    if (!this.sim.buyBakeryUpgrade(id)) return
+    this.sfx.unlock()
+    this.play(this.sim.drainEvents())
+    this.persist()
+    this.hud.sync(this.sim.state)
+  }
+
+  private buyDock(): void {
+    if (!this.sim.buyDock()) return
+    this.sfx.unlock()
+    this.play(this.sim.drainEvents())
+    this.persist()
+    this.hud.sync(this.sim.state)
+  }
+
+  private buyTruckUpgrade(id: Parameters<FarmSim['buyTruckUpgrade']>[0]): void {
+    if (!this.sim.buyTruckUpgrade(id)) return
+    this.sfx.unlock()
+    this.play(this.sim.drainEvents())
+    this.persist()
+    this.hud.sync(this.sim.state)
+  }
+
+  private buyFestival(): void {
+    if (!this.sim.buyFestival()) return
     this.sfx.unlock()
     this.play(this.sim.drainEvents())
     this.persist()

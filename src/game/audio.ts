@@ -62,6 +62,25 @@ export class Sfx {
     this.tone(740, 0.1, 'sine', 0.03, 0.06)
   }
 
+  bake(): void {
+    if (!this.allow('bake', 0.1)) return
+    this.tone(330, 0.08, 'triangle', 0.03)
+    this.tone(494, 0.1, 'sine', 0.025, 0.05)
+  }
+
+  truck(): void {
+    if (!this.allow('truck', 0.2)) return
+    this.tone(180, 0.12, 'square', 0.02)
+    this.tone(240, 0.1, 'triangle', 0.025, 0.08)
+  }
+
+  truckDone(): void {
+    if (!this.allow('truckDone', 0.2)) return
+    this.tone(392, 0.1, 'triangle', 0.035)
+    this.tone(523, 0.12, 'sine', 0.03, 0.08)
+    this.tone(659, 0.16, 'triangle', 0.03, 0.16)
+  }
+
   victory(): void {
     if (this.muted) return
     const notes: { freq: number; delay: number; dur: number }[] = [

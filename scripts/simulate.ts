@@ -1,4 +1,22 @@
 import {
+  BAKERY_COST,
+  BATCH_SIZES,
+  DISPLAY_CAPS,
+  DOCK_COST,
+  EXPRESS_MULTS,
+  FESTIVAL_COST,
+  OVEN_SECONDS,
+  RECIPES,
+  TRUCK_COOLDOWNS,
+  bakeryMaxLevel,
+  batchSize,
+  displayCap,
+  ovenSeconds,
+  recipeRawValue,
+  truckMaxLevel,
+} from '../src/game/bakery'
+import { orderFilled } from '../src/game/bakerySim'
+import {
   ADVERTISE_SPAWN,
   BOOT_SPEEDS,
   CASHIER_WAIT,
@@ -31,15 +49,17 @@ import {
   standCap,
   upgradeCosts,
 } from '../src/game/economy'
-import { BOARD, BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, FEEDERS, PADS, PLAYER_SPAWN, STAND_BODY, STAND_POINT, STARTER_COINS, customerSlot } from '../src/game/layout'
+import { BAKERY_BODY, BAKERY_PAD, BAKERY_POINT, BOARD, BOUNDS, BOUNDS_DOUBLED, CUSTOMER_ROAD, DOCK_PAD, DOCK_POINT, FEEDERS, PADS, PLAYER_SPAWN, STAND_BODY, STAND_POINT, STARTER_COINS, customerSlot } from '../src/game/layout'
 import {
   FarmSim,
   TUNE,
+  act3Ready,
   applyDoubleFarm,
   canWin,
   coinValueSum,
   doubleFarmBlock,
   farmBounds,
+  festivalBlock,
   syncHelpers,
   wealth,
   type CustomerState,
@@ -47,7 +67,7 @@ import {
   type SimEvent,
 } from '../src/game/sim'
 import { SAVE_KEY, type StorageLike, clearState, fromSave, loadState, toSave, writeState } from '../src/game/storage'
-import { BASE_PLOT_IDS, EXPAND_PLOT_IDS, UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
+import { BAKERY_UPGRADE_IDS, BASE_PLOT_IDS, EXPAND_PLOT_IDS, RECIPE_IDS, TRUCK_UPGRADE_IDS, UPGRADE_IDS, type ItemId, type UpgradeId } from '../src/game/types'
 
 let failures = 0
 let passed = 0
@@ -1589,13 +1609,23 @@ function winCondition(): void {
   maxEverything(sim)
   check(!canWin(sim.state), 'maxing upgrades on the doubled farm still needs the north plots')
   unlockNorth(sim)
-  sim.state.upgrades.advertise = 0
-  check(!canWin(sim.state), 'opening every plot still needs maxed upgrades')
-  sim.state.upgrades.advertise = 10
-  check(canWin(sim.state), 'the doubled farm wins when every plot and upgrade is done')
   sim.tick(0.05, 0, 0)
+  const opened = sim.drainEvents().filter((event) => event.type === 'act3')
+  check(sim.state.act3Open, 'Act 3 opens once all 12 plots are unlocked')
+  check(opened.length === 1, 'the Act 3 milestone fires once')
+  check(!sim.state.won && !canWin(sim.state), 'opening Act 3 is not the Grand Harvest Festival win')
+  sim.state.upgrades.advertise = 0
+  check(!canWin(sim.state), 'opening every plot still needs maxed farm upgrades')
+  sim.state.upgrades.advertise = 10
+  check(!canWin(sim.state), 'maxed Act 2 progress still needs the bakery, dock, and Act 3 upgrades')
+  maxAct3(sim)
+  sim.state.coins = FESTIVAL_COST - 1
+  check(!festivalBlock(sim.state).ok && !sim.buyFestival(), 'the festival still needs 25,000 coins')
+  sim.state.coins = FESTIVAL_COST
+  check(canWin(sim.state) && festivalBlock(sim.state).ok, 'the festival unlocks when Act 3 is fully maxed')
+  check(sim.buyFestival(), 'buying the Grand Harvest Festival succeeds')
   const first = sim.drainEvents().filter((event) => event.type === 'win')
-  check(sim.state.won, 'the win flag sets when the milestone lands')
+  check(sim.state.won, 'the win flag sets when the festival is purchased')
   check(first.length === 1, 'the win event fires once')
   sim.tick(0.05, 0, 0)
   check(sim.drainEvents().every((event) => event.type !== 'win'), 'the win event does not fire again')
@@ -1604,7 +1634,7 @@ function winCondition(): void {
   check(saved.won, 'won persists across reload')
   const resumed = new FarmSim(saved)
   check(resumed.state.won, 'a reloaded winner stays won')
-  check(!resumed.checkWin(), 'reload does not retrigger the win')
+  check(resumed.checkWin(), 'a reloaded winner stays marked won')
   resumed.tick(0.05, 0, 0)
   check(resumed.drainEvents().every((event) => event.type !== 'win'), 'a reloaded winner does not emit win again')
 
@@ -1612,7 +1642,340 @@ function winCondition(): void {
   writeState(sim.state, store)
   clearState(store)
   const reset = loadState(store)
-  check(!reset.won && !reset.farmDoubled, 'reset farm clears the win')
+  check(!reset.won && !reset.farmDoubled && !reset.act3Open, 'reset farm clears the win')
+}
+
+function maxAct3(sim: FarmSim): void {
+  sim.state.bakery.unlocked = true
+  sim.state.bakery.paid = BAKERY_COST
+  for (const id of RECIPE_IDS) sim.state.bakery.recipes[id] = true
+  for (const id of BAKERY_UPGRADE_IDS) sim.state.bakery.upgrades[id] = bakeryMaxLevel(id)
+  sim.state.dock.unlocked = true
+  sim.state.dock.paid = DOCK_COST
+  for (const id of TRUCK_UPGRADE_IDS) sim.state.dock.upgrades[id] = truckMaxLevel(id)
+}
+
+function act3ReadyFarm(): FarmSim {
+  const sim = new FarmSim()
+  maxEverything(sim)
+  sim.state.coins = 10000
+  sim.doubleFarm()
+  maxEverything(sim)
+  unlockNorth(sim)
+  sim.tick(0.05, 0, 0)
+  sim.drainEvents()
+  sim.state.coins = 80_000
+  return sim
+}
+
+function bakeryEconomyAndUnlocks(): void {
+  check(BAKERY_COST === 2500 && DOCK_COST === 3000 && FESTIVAL_COST === 25000, 'Act 3 unlock prices')
+  check(RECIPES.cornbread.ingredients.corn === 2 && RECIPES.cornbread.ingredients.egg === 1, 'cornbread recipe')
+  check(RECIPES.berryTart.ingredients.berry === 2 && RECIPES.sweetCustard.ingredients.milk === 1, 'tart and custard recipes')
+  check(RECIPES.countryPie.ingredients.berry === 2 && RECIPES.harvestFeast.ingredients.flower === 1, 'pie and feast recipes')
+  for (const id of RECIPE_IDS) {
+    const raw = recipeRawValue(id)
+    check(RECIPES[id].sell >= raw * 2.5 && RECIPES[id].sell <= raw * 3, `${id} sells for about 2.5-3x raw value`)
+  }
+  check(OVEN_SECONDS[0] === 8 && BATCH_SIZES.join(',') === '1,2,3', 'oven and batch curves')
+  check(DISPLAY_CAPS[0] === 10 && DISPLAY_CAPS[DISPLAY_CAPS.length - 1] === 40, 'display case caps')
+  check(TRUCK_COOLDOWNS[0] > TRUCK_COOLDOWNS[TRUCK_COOLDOWNS.length - 1], 'arrival speed shortens cooldown')
+  check(EXPRESS_MULTS[0] === 1.25, 'base express bonus')
+
+  const locked = new FarmSim()
+  locked.state.coins = 20_000
+  check(!locked.buyBakery() && !locked.state.bakery.unlocked, 'bakery stays locked before Act 3')
+  check(!locked.buyDock() && !locked.state.dock.unlocked, 'dock stays locked before Act 3')
+
+  const sim = act3ReadyFarm()
+  check(act3Ready(sim.state) && sim.state.act3Open, 'Act 3 is ready on a finished doubled farm')
+  check(sim.buyBakery() && sim.state.bakery.unlocked && sim.state.bakery.recipes.cornbread, 'buying the bakery unlocks cornbread')
+  check(!sim.state.bakery.recipes.berryTart, 'later recipes stay locked')
+  check(sim.buyRecipe('berryTart') && sim.state.bakery.recipes.berryTart, 'berry tart unlocks from the shop')
+  check(sim.buyDock() && sim.state.dock.unlocked, 'the loading dock unlocks from the shop')
+
+  const pad = act3ReadyFarm()
+  pad.placePlayer(BAKERY_PAD.x, BAKERY_PAD.z)
+  pad.state.player.movedOnce = true
+  steps(pad, BAKERY_COST / TUNE.payPerSecond + 0.3)
+  check(pad.state.bakery.unlocked, 'the bakery pad opens the bakery')
+  pad.placePlayer(DOCK_PAD.x, DOCK_PAD.z)
+  steps(pad, DOCK_COST / TUNE.payPerSecond + 0.3)
+  check(pad.state.dock.unlocked, 'the dock pad opens the loading dock')
+}
+
+function bakeryBakingAndSales(): void {
+  const sim = act3ReadyFarm()
+  check(sim.buyBakery(), 'bake test buys the bakery')
+  sim.state.stand.corn = 4
+  sim.state.stand.egg = 2
+  sim.placePlayer(BAKERY_POINT.x, BAKERY_POINT.z)
+  sim.tick(0.05, 0, 0)
+  check(sim.state.bakery.oven.recipe === 'cornbread', 'standing at the bakery starts cornbread')
+  check(sim.state.stand.corn === 2 && sim.state.stand.egg === 1, 'baking deducts the recipe ingredients')
+  sim.placePlayer(0, 6)
+  const wait = ovenSeconds(sim.state.bakery.upgrades) + 0.1
+  steps(sim, wait)
+  check(sim.state.bakery.display.cornbread === batchSize(sim.state.bakery.upgrades), 'a finished bake stocks the display case')
+
+  sim.state.coins = 20_000
+  check(sim.buyBakeryUpgrade('ovenSpeed'), 'oven speed buys')
+  check(ovenSeconds(sim.state.bakery.upgrades) < OVEN_SECONDS[0], 'oven speed shortens bake time')
+  check(sim.buyBakeryUpgrade('batchSize'), 'batch size buys')
+  check(batchSize(sim.state.bakery.upgrades) === 2, 'batch size rises to 2')
+  check(sim.buyBakeryUpgrade('displayCase'), 'display case buys')
+  check(displayCap(sim.state.bakery.upgrades) === DISPLAY_CAPS[1], 'display case capacity grows')
+
+  sim.state.bakery.display.cornbread = displayCap(sim.state.bakery.upgrades)
+  sim.state.stand.corn = 4
+  sim.state.stand.egg = 2
+  sim.placePlayer(BAKERY_POINT.x, BAKERY_POINT.z)
+  sim.tick(0.05, 0, 0)
+  check(sim.state.bakery.oven.recipe === null, 'a full display case refuses another bake')
+
+  const sale = act3ReadyFarm()
+  check(sale.buyBakery(), 'sale test buys the bakery')
+  sale.state.bakery.display.cornbread = 2
+  sale.state.stand = standOf({ hay: 4 })
+  sale.state.customers = [{ id: 1, x: 0, z: -4.9, yaw: 0, phase: 'buy', wait: 0.01, moving: false, lane: 1 }]
+  sale.state.customerTimer = 30
+  sale.placePlayer(0, 6)
+  const before = sale.state.bakery.display.cornbread
+  sale.tick(0.05, 0, 0)
+  check(sale.state.bakery.display.cornbread === before - 1, 'a walk-up customer buys a baked good from the case')
+  check(sale.state.stats.sold >= 5, 'the customer still buys the raw basket too')
+
+  const bank = act3ReadyFarm()
+  check(bank.buyBakery() && bank.state.upgrades.autoBank > 0, 'baked auto-bank setup')
+  bank.state.bakery.display.cornbread = 1
+  bank.state.stand = standOf({})
+  bank.state.customers = [{ id: 2, x: 0, z: -4.9, yaw: 0, phase: 'buy', wait: 0.01, moving: false, lane: 1 }]
+  bank.state.customerTimer = 30
+  bank.placePlayer(0, 6)
+  const purse = bank.state.coins
+  bank.tick(0.05, 0, 0)
+  check(bank.state.coins === purse + RECIPES.cornbread.sell, 'auto-bank credits a baked-good sale')
+}
+
+function bakersWorkAndStayClear(): void {
+  const sim = act3ReadyFarm()
+  check(sim.buyBakery(), 'baker test buys the bakery')
+  sim.state.coins = 20_000
+  check(sim.buyBakeryUpgrade('bakers'), 'the first baker hires')
+  check(sim.state.bakers.length === 1, 'one baker appears')
+  sim.state.stand.corn = 6
+  sim.state.stand.egg = 3
+  sim.state.customerTimer = 30
+  sim.state.customers = []
+  const baker = sim.state.bakers[0]
+  if (!baker) throw new Error('missing baker')
+  baker.x = STAND_POINT.x
+  baker.z = STAND_POINT.z
+  let baked = false
+  let stocked = false
+  const step = 1 / 60
+  for (let i = 0; i < 20 * 60; i++) {
+    sim.tick(step, 0, 0)
+    if (sim.state.bakery.oven.recipe || sim.state.bakery.display.cornbread > 0) baked = true
+    if (sim.state.bakery.display.cornbread > 0) stocked = true
+    if (stocked) break
+  }
+  check(baked, 'the baker pulls ingredients and runs the oven')
+  check(stocked, 'the baker stocks the display case')
+
+  const crew = act3ReadyFarm()
+  check(crew.buyBakery(), 'baker collision buys the bakery')
+  crew.state.coins = 40_000
+  crew.buyBakeryUpgrade('bakers')
+  crew.buyBakeryUpgrade('bakers')
+  crew.buyBakeryUpgrade('bakers')
+  check(crew.state.bakers.length === 3, 'three bakers hire')
+  crew.state.stand.corn = 40
+  crew.state.stand.egg = 20
+  crew.state.stand.berry = 20
+  crew.state.stand.milk = 10
+  crew.state.bakery.recipes.berryTart = true
+  const last = crew.state.bakers.map((entry) => ({ x: entry.x, z: entry.z }))
+  const still = crew.state.bakers.map(() => 0)
+  let worst = 0
+  let overlap = ''
+  for (let i = 0; i < 90 * 60; i++) {
+    const t = i / 60
+    crew.placePlayer(Math.sin(t * 0.4) * 2.4, -0.4 + Math.cos(t * 0.3) * 1.6)
+    if (crew.state.stand.corn < 4) crew.state.stand.corn = 12
+    if (crew.state.stand.egg < 2) crew.state.stand.egg = 8
+    crew.tick(1 / 60, 0, 0)
+    crew.state.bakers.forEach((entry, index) => {
+      const moved = Math.hypot(entry.x - last[index].x, entry.z - last[index].z)
+      last[index] = { x: entry.x, z: entry.z }
+      const traveling = entry.job.kind !== 'idle' && entry.moving
+      if (moved < 0.003 && traveling) still[index] += 1 / 60
+      else still[index] = 0
+      worst = Math.max(worst, still[index])
+      const bakeryD = Math.hypot(entry.x - BAKERY_BODY.x, entry.z - BAKERY_BODY.z)
+      if (bakeryD < BAKERY_BODY.r + TUNE.playerRadius * 0.9 - 0.02) overlap = `baker ${entry.id} overlaps the bakery`
+      const standD = Math.hypot(entry.x - STAND_BODY.x, entry.z - STAND_BODY.z)
+      if (standD < STAND_BODY.r + TUNE.playerRadius * 0.9 - 0.02) overlap = `baker ${entry.id} overlaps the stand`
+    })
+  }
+  check(overlap === '', overlap || 'bakers stay clear of the bakery and stand')
+  check(worst <= 5, `bakers keep moving over a 90s 60fps run (${worst.toFixed(2)}s)`)
+}
+
+function deliveryTruckLifecycle(): void {
+  const sim = act3ReadyFarm()
+  check(sim.buyBakery() && sim.buyDock(), 'truck test opens bakery and dock')
+  sim.state.bakery.recipes.berryTart = true
+  sim.state.truck.cooldown = 0
+  sim.state.stand.hay = 40
+  sim.state.stand.corn = 20
+  sim.state.stand.flower = 12
+  sim.state.stand.berry = 16
+  sim.state.stand.egg = 12
+  sim.state.stand.milk = 10
+  sim.state.bakery.display.cornbread = 8
+  sim.state.bakery.display.berryTart = 4
+  sim.tick(0.05, 0, 0)
+  check(sim.state.truck.phase === 'arriving' || sim.state.truck.phase === 'parked', 'the truck arrives after the dock opens')
+  for (let i = 0; i < 8 * 60 && sim.state.truck.phase !== 'parked'; i++) sim.tick(1 / 60, 0, 0)
+  check(sim.state.truck.phase === 'parked', 'the truck parks at the loading dock')
+  check(sim.state.truck.order.length > 0, 'a parked truck presents an order')
+  check(
+    sim.state.truck.order.every((line) => line.kind !== 'baked' || sim.state.bakery.recipes[line.id as 'cornbread']),
+    'orders never request locked recipes',
+  )
+  check(!sim.state.truck.order.some((line) => line.kind === 'baked' && line.id === 'harvestFeast'), 'locked feast is never ordered')
+
+  sim.placePlayer(DOCK_POINT.x, DOCK_POINT.z)
+  const purse = sim.state.coins
+  let finished = false
+  for (let i = 0; i < 20 * 60; i++) {
+    sim.tick(1 / 60, 0, 0)
+    if (sim.state.truck.phase === 'leaving' || sim.state.truck.phase === 'away') {
+      finished = true
+      break
+    }
+  }
+  check(finished, 'standing at the dock loads and finishes the order')
+  check(sim.state.coins > purse || coinValueSum(sim.state) > 0, 'a completed truck pays a bulk payout')
+
+  const express = act3ReadyFarm()
+  check(express.buyBakery() && express.buyDock() && express.state.upgrades.autoBank > 0, 'express test setup')
+  express.state.truck.phase = 'parked'
+  express.state.truck.timer = 40
+  express.state.truck.expressLeft = 20
+  express.state.truck.order = [{ kind: 'raw', id: 'hay', need: 2, got: 0 }]
+  express.state.truck.loadedValue = 0
+  express.state.stand.hay = 4
+  express.placePlayer(DOCK_POINT.x, DOCK_POINT.z)
+  const bank = express.state.coins
+  for (let i = 0; i < 4 * 60 && express.state.truck.phase === 'parked'; i++) express.tick(1 / 60, 0, 0)
+  check(express.state.truck.phase !== 'parked', 'an express fill sends the truck away')
+  check(express.state.coins > bank, 'express completion credits the purse when auto-bank is on')
+
+  const timeout = act3ReadyFarm()
+  check(timeout.buyDock(), 'timeout test opens the dock')
+  timeout.state.truck.phase = 'parked'
+  timeout.state.truck.timer = 0.05
+  timeout.state.truck.expressLeft = 0
+  timeout.state.truck.order = [{ kind: 'raw', id: 'hay', need: 6, got: 2 }]
+  timeout.state.truck.loadedValue = 6
+  timeout.tick(0.1, 0, 0)
+  check(timeout.state.truck.phase === 'leaving', 'an expired order sends the truck away')
+
+  const upgraded = act3ReadyFarm()
+  check(upgraded.buyDock(), 'upgrade test opens the dock')
+  upgraded.state.coins = 40_000
+  const cool = upgraded.state.dock.upgrades.arrivalSpeed
+  check(upgraded.buyTruckUpgrade('arrivalSpeed'), 'arrival speed buys')
+  check(upgraded.state.dock.upgrades.arrivalSpeed === cool + 1, 'arrival speed level rises')
+  check(upgraded.buyTruckUpgrade('truckSize') && upgraded.buyTruckUpgrade('expressBonus'), 'truck size and express bonus buy')
+}
+
+function act3SaveMigration(): void {
+  const fresh = fromSave(toSave(new FarmSim().state))
+  check(!fresh.act3Open && !fresh.bakery.unlocked && !fresh.dock.unlocked, 'a fresh save keeps Act 3 locked')
+  check(fresh.bakery.upgrades.bakers === 0 && fresh.dock.upgrades.truckSize === 0, 'new Act 3 upgrades default to 0')
+
+  const legacy = toSave(new FarmSim().state) as Record<string, unknown>
+  delete legacy.act3Open
+  delete legacy.act3Announced
+  delete legacy.bakery
+  delete legacy.dock
+  delete legacy.truck
+  delete legacy.bakers
+  const migrated = fromSave(legacy)
+  check(!migrated.act3Open && !migrated.bakery.unlocked && migrated.bakery.display.cornbread === 0, 'old saves default Act 3 fields')
+
+  const oldWin = act3ReadyFarm()
+  const oldSave = toSave(oldWin.state) as Record<string, unknown>
+  oldSave.won = true
+  delete oldSave.act3Open
+  delete oldSave.act3Announced
+  delete oldSave.bakery
+  delete oldSave.dock
+  delete oldSave.truck
+  delete oldSave.bakers
+  const restored = fromSave(oldSave)
+  check(!restored.won, 'an old Act 2 win does not skip the Grand Harvest Festival')
+  check(restored.act3Open && restored.farmDoubled, 'an old 12-plot save opens Act 3')
+  const playable = new FarmSim(restored)
+  playable.state.coins = 20_000
+  check(playable.buyBakery() && playable.buyDock(), 'a migrated Act 2 winner can play Act 3')
+
+  const round = act3ReadyFarm()
+  check(round.buyBakery() && round.buyRecipe('berryTart') && round.buyDock(), 'round-trip Act 3 purchases')
+  round.state.bakery.display.cornbread = 3
+  round.state.bakery.upgrades.ovenSpeed = 2
+  round.state.dock.upgrades.truckSize = 1
+  const again = fromSave(toSave(round.state))
+  check(again.bakery.unlocked && again.bakery.recipes.berryTart && again.dock.unlocked, 'Act 3 unlocks round-trip')
+  check(again.bakery.display.cornbread === 3 && again.bakery.upgrades.ovenSpeed === 2, 'display stock and oven speed persist')
+  check(again.dock.upgrades.truckSize === 1, 'truck upgrades persist')
+}
+
+function act3PlaythroughHasNoDeadlock(): void {
+  const sim = act3ReadyFarm()
+  sim.state.coins = 120_000
+  check(sim.buyBakery(), 'playthrough buys the bakery')
+  for (const id of RECIPE_IDS) {
+    if (id === 'cornbread') continue
+    check(sim.buyRecipe(id), `playthrough unlocks ${id}`)
+  }
+  for (const id of BAKERY_UPGRADE_IDS) {
+    while (sim.state.bakery.upgrades[id] < bakeryMaxLevel(id)) {
+      check(sim.buyBakeryUpgrade(id), `playthrough buys ${id}`)
+    }
+  }
+  check(sim.buyDock(), 'playthrough buys the dock')
+  for (const id of TRUCK_UPGRADE_IDS) {
+    while (sim.state.dock.upgrades[id] < truckMaxLevel(id)) {
+      check(sim.buyTruckUpgrade(id), `playthrough buys ${id}`)
+    }
+  }
+  sim.state.stand.corn = 20
+  sim.state.stand.egg = 10
+  sim.state.stand.berry = 10
+  sim.state.stand.milk = 6
+  sim.state.stand.flower = 4
+  sim.state.stand.hay = 20
+  sim.placePlayer(BAKERY_POINT.x, BAKERY_POINT.z)
+  sim.state.truck.cooldown = 0
+  let sawTruck = false
+  let sawBake = false
+  for (let i = 0; i < 80 * 60; i++) {
+    if (i === 20 * 60) sim.placePlayer(DOCK_POINT.x, DOCK_POINT.z)
+    if (sim.state.stand.corn < 4) sim.state.stand.corn = 10
+    if (sim.state.stand.egg < 2) sim.state.stand.egg = 6
+    sim.tick(1 / 60, 0, 0)
+    if (sim.state.bakery.display.cornbread > 0 || sim.state.bakery.oven.recipe) sawBake = true
+    if (sim.state.truck.phase !== 'away') sawTruck = true
+  }
+  check(sawBake, 'the playthrough bakery keeps baking')
+  check(sawTruck, 'the playthrough truck arrives')
+  sim.state.coins = FESTIVAL_COST
+  check(sim.buyFestival() && sim.state.won, 'the playthrough reaches the Grand Harvest Festival')
+  check(orderFilled({ phase: 'parked', x: 0, z: 0, cooldown: 0, timer: 1, expressLeft: 1, order: [{ kind: 'raw', id: 'hay', need: 1, got: 1 }], loadedValue: 3 }), 'a filled order reads complete')
 }
 
 function failNow(message: string): never {
@@ -1637,6 +2000,12 @@ autoBankCreditsSales()
 advertiseThroughputAndClearance()
 doubleTheFarmGate()
 winCondition()
+bakeryEconomyAndUnlocks()
+bakeryBakingAndSales()
+bakersWorkAndStayClear()
+deliveryTruckLifecycle()
+act3SaveMigration()
+act3PlaythroughHasNoDeadlock()
 saving()
 dayOnTheFarm()
 
