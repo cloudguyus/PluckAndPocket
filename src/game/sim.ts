@@ -1800,6 +1800,8 @@ function blocks(state: FarmState): Obstacle[] {
 
 const PUSH_CLEARANCE = 0.05
 const PUSH_PASSES = 8
+const REACH_STEP = 0.18
+const OPEN_YARD = { x: PLAYER_SPAWN.x, z: 0.45 }
 
 /** Push an overlapping body radially clear of every obstacle, then clamp to the yard. */
 export function pushOutOfObstacles(
@@ -1809,8 +1811,10 @@ export function pushOutOfObstacles(
   obstacles: readonly Obstacle[],
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
 ): { x: number; z: number } {
-  let px = x
-  let pz = z
+  const startX = clamp(x, bounds.minX, bounds.maxX)
+  const startZ = clamp(z, bounds.minZ, bounds.maxZ)
+  let px = startX
+  let pz = startZ
   for (let pass = 0; pass < PUSH_PASSES; pass++) {
     let pushed = false
     for (const obstacle of obstacles) {
@@ -1837,7 +1841,178 @@ export function pushOutOfObstacles(
     pz = clamp(pz, bounds.minZ, bounds.maxZ)
     if (!pushed) break
   }
-  return { x: px, z: pz }
+  if (isSafePlacement(px, pz, radius, obstacles, bounds)) return { x: px, z: pz }
+  return findSafePlacement(startX, startZ, px, pz, radius, obstacles, bounds)
+}
+
+function inYard(
+  x: number,
+  z: number,
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+): boolean {
+  return x >= bounds.minX - 1e-9 && x <= bounds.maxX + 1e-9 && z >= bounds.minZ - 1e-9 && z <= bounds.maxZ + 1e-9
+}
+
+function isSafePlacement(
+  x: number,
+  z: number,
+  radius: number,
+  obstacles: readonly Obstacle[],
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+): boolean {
+  return inYard(x, z, bounds) && !hits(x, z, radius, obstacles) && canReachOpenYard(x, z, radius, obstacles, bounds)
+}
+
+function openYardPoint(bounds: { minX: number; maxX: number; minZ: number; maxZ: number }): { x: number; z: number } {
+  return {
+    x: clamp(OPEN_YARD.x, bounds.minX, bounds.maxX),
+    z: clamp(OPEN_YARD.z, bounds.minZ, bounds.maxZ),
+  }
+}
+
+/** True when a body at (x, z) can walk to the open middle of the yard. */
+function canReachOpenYard(
+  x: number,
+  z: number,
+  radius: number,
+  obstacles: readonly Obstacle[],
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+): boolean {
+  if (!inYard(x, z, bounds) || hits(x, z, radius, obstacles)) return false
+  const goal = openYardPoint(bounds)
+  if (Math.hypot(x - goal.x, z - goal.z) <= 0.7) return true
+  const cols = Math.max(1, Math.round((bounds.maxX - bounds.minX) / REACH_STEP))
+  const rows = Math.max(1, Math.round((bounds.maxZ - bounds.minZ) / REACH_STEP))
+  const cellX = (col: number) => bounds.minX + (col / cols) * (bounds.maxX - bounds.minX)
+  const cellZ = (row: number) => bounds.minZ + (row / rows) * (bounds.maxZ - bounds.minZ)
+  const walkable = (col: number, row: number) => {
+    if (col < 0 || row < 0 || col > cols || row > rows) return false
+    return !hits(cellX(col), cellZ(row), radius, obstacles)
+  }
+  const nearestWalkable = (sx: number, sz: number): { col: number; row: number } | null => {
+    const guessCol = Math.round(((sx - bounds.minX) / Math.max(1e-6, bounds.maxX - bounds.minX)) * cols)
+    const guessRow = Math.round(((sz - bounds.minZ) / Math.max(1e-6, bounds.maxZ - bounds.minZ)) * rows)
+    let best: { col: number; row: number } | null = null
+    let bestD = Infinity
+    for (let dc = -2; dc <= 2; dc++) {
+      for (let dr = -2; dr <= 2; dr++) {
+        const col = guessCol + dc
+        const row = guessRow + dr
+        if (!walkable(col, row)) continue
+        const dist = Math.hypot(cellX(col) - sx, cellZ(row) - sz)
+        if (dist < bestD) {
+          best = { col, row }
+          bestD = dist
+        }
+      }
+    }
+    return bestD <= REACH_STEP * 2.2 ? best : null
+  }
+  const start = nearestWalkable(x, z)
+  const finish = nearestWalkable(goal.x, goal.z)
+  if (!start || !finish) return false
+  if (start.col === finish.col && start.row === finish.row) return true
+  const seen = new Uint8Array((cols + 1) * (rows + 1))
+  const queue: number[] = [start.col * (rows + 1) + start.row]
+  seen[queue[0]] = 1
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+    [1, 1],
+    [1, -1],
+    [-1, 1],
+    [-1, -1],
+  ] as const
+  for (let i = 0; i < queue.length; i++) {
+    const key = queue[i]
+    const col = Math.floor(key / (rows + 1))
+    const row = key - col * (rows + 1)
+    if (col === finish.col && row === finish.row) return true
+    for (const [dc, dr] of dirs) {
+      const nc = col + dc
+      const nr = row + dr
+      if (!walkable(nc, nr)) continue
+      const next = nc * (rows + 1) + nr
+      if (seen[next]) continue
+      seen[next] = 1
+      queue.push(next)
+    }
+  }
+  return false
+}
+
+function findSafePlacement(
+  originX: number,
+  originZ: number,
+  pushedX: number,
+  pushedZ: number,
+  radius: number,
+  obstacles: readonly Obstacle[],
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+): { x: number; z: number } {
+  const candidates: { x: number; z: number }[] = []
+  const consider = (cx: number, cz: number) => {
+    candidates.push({ x: clamp(cx, bounds.minX, bounds.maxX), z: clamp(cz, bounds.minZ, bounds.maxZ) })
+  }
+  consider(pushedX, pushedZ)
+  const nearby = nearestOverlap(pushedX, pushedZ, radius, obstacles) ?? nearestObstacleBody(originX, originZ, obstacles)
+  if (nearby) {
+    const minDist = radius + nearby.r + PUSH_CLEARANCE
+    for (let i = 0; i < 24; i++) {
+      const angle = (i / 24) * Math.PI * 2
+      consider(nearby.x + Math.cos(angle) * minDist, nearby.z + Math.sin(angle) * minDist)
+    }
+  }
+  const goal = openYardPoint(bounds)
+  for (let step = 1; step <= 16; step++) {
+    const t = step / 16
+    consider(pushedX + (goal.x - pushedX) * t, pushedZ + (goal.z - pushedZ) * t)
+    consider(originX + (goal.x - originX) * t, originZ + (goal.z - originZ) * t)
+    consider(STAND_POINT.x, STAND_POINT.z + step * 0.2)
+  }
+  consider(goal.x, goal.z)
+  consider(PLAYER_SPAWN.x, PLAYER_SPAWN.z)
+  let best: { x: number; z: number } | null = null
+  let bestD = Infinity
+  for (const candidate of candidates) {
+    if (!isSafePlacement(candidate.x, candidate.z, radius, obstacles, bounds)) continue
+    const dist = Math.hypot(candidate.x - originX, candidate.z - originZ)
+    if (dist < bestD) {
+      best = candidate
+      bestD = dist
+    }
+  }
+  if (best) return best
+  const cols = Math.max(1, Math.round((bounds.maxX - bounds.minX) / REACH_STEP))
+  const rows = Math.max(1, Math.round((bounds.maxZ - bounds.minZ) / REACH_STEP))
+  for (let col = 0; col <= cols; col++) {
+    for (let row = 0; row <= rows; row++) {
+      const cx = bounds.minX + (col / cols) * (bounds.maxX - bounds.minX)
+      const cz = bounds.minZ + (row / rows) * (bounds.maxZ - bounds.minZ)
+      if (!isSafePlacement(cx, cz, radius, obstacles, bounds)) continue
+      const dist = Math.hypot(cx - originX, cz - originZ)
+      if (dist < bestD) {
+        best = { x: cx, z: cz }
+        bestD = dist
+      }
+    }
+  }
+  return best ?? { x: goal.x, z: goal.z }
+}
+
+function nearestObstacleBody(x: number, z: number, obstacles: readonly Obstacle[]): Obstacle | null {
+  let best: Obstacle | null = null
+  let bestD = Infinity
+  for (const obstacle of obstacles) {
+    const dist = Math.hypot(x - obstacle.x, z - obstacle.z)
+    if (dist < bestD) {
+      best = obstacle
+      bestD = dist
+    }
+  }
+  return best
 }
 
 /** Free the farmer, farmhands, and bakers if a spawned building covers them. */

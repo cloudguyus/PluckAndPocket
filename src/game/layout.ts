@@ -61,11 +61,15 @@ export const BAKER_HOMES = [
   { x: 2.7, z: -2.7 },
 ] as const
 
-/** Loading dock sits west of the stand, off the customer queue and the flower beds. */
-export const DOCK_BODY = { x: -4.72, z: -3.32, r: 0.62 }
-export const DOCK_POINT = { x: -4.72, z: -2.16 }
-export const DOCK_PAD = { x: -2.62, z: -3.12 }
-export const TRUCK_PARK = { x: -4.72, z: -5.38 }
+/**
+ * Loading dock sits west of the stand, off the customer queue and the flower beds.
+ * West and south gaps clear the farmer (2 * 0.32) plus a walk-around margin so the
+ * southwest yard corner never seals shut.
+ */
+export const DOCK_BODY = { x: -4.0, z: -2.6, r: 0.62 }
+export const DOCK_POINT = { x: -4.0, z: -1.44 }
+export const DOCK_PAD = { x: -2.05, z: -3.55 }
+export const TRUCK_PARK = { x: -4.0, z: -5.38 }
 export const TRUCK_ENTER = { x: -6.55, z: -5.38 }
 export const TRUCK_EXIT = { x: 6.55, z: -5.38 }
 export const TRUCK_BODY = { x: TRUCK_PARK.x, z: TRUCK_PARK.z, r: 0.92 }
