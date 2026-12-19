@@ -813,8 +813,8 @@ function buildStandBadge(stand: THREE.Object3D): StandBadge {
   const tex = new THREE.CanvasTexture(canvas)
   tex.colorSpace = THREE.SRGBColorSpace
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }))
-  sprite.position.set(0, 2.92, -0.2)
-  sprite.scale.set(5.7, 5.7 * (BADGE_H / BADGE_W), 1)
+  sprite.position.set(0, 2.78, -0.2)
+  sprite.scale.set(4.25, 4.25 * (BADGE_H / BADGE_W), 1)
   sprite.visible = false
   sprite.renderOrder = 2
   stand.add(sprite)

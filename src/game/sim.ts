@@ -317,7 +317,7 @@ export class FarmSim {
     this.state.coins = next
     syncHelpers(this.state)
     this.events.push({ type: 'upgrade', id })
-    if (id === 'autoBank') sweepStandCoins(this.state, this.events, true)
+    if (id === 'autoBank') sweepStandCoins(this.state, this.events)
     return true
   }
 
@@ -524,7 +524,8 @@ function jobStillValid(state: FarmState, helper: HelperState): boolean {
   }
   if (job.kind === 'harvestPlot' && job.plot) {
     if (helper.carry.length >= HELPER_CARRY) return false
-    return plotHasRipe(state, job.plot)
+    if (plotClaimedByOther(state, helper, job.plot)) return false
+    return plotHasHarvestWork(state, job.plot)
   }
   if (job.kind === 'feedPen' && job.plot && isAnimalPlot(job.plot)) {
     return penNeedsFeed(state, job.plot, helper.carry)
@@ -540,16 +541,22 @@ function pickHelperJob(state: FarmState, helper: HelperState, index: number): He
   if (helper.carry.length >= HELPER_CARRY && standCount(state.stand) < standCap(state.upgrades)) {
     return { kind: 'unloadStand', plot: null }
   }
-  if (helper.job.kind === 'harvestPlot' && helper.job.plot && helper.carry.length < HELPER_CARRY && plotHasRipe(state, helper.job.plot)) {
+  if (
+    helper.job.kind === 'harvestPlot' &&
+    helper.job.plot &&
+    helper.carry.length < HELPER_CARRY &&
+    plotHasHarvestWork(state, helper.job.plot) &&
+    !plotClaimedByOther(state, helper, helper.job.plot)
+  ) {
     return helper.job
   }
   const feedPlot = nextFeedPen(state, helper, index)
   if (feedPlot) return { kind: 'feedPen', plot: feedPlot }
-  const collectPlot = nextCollectPen(state, helper, index)
-  if (collectPlot && helper.carry.length < HELPER_CARRY) return { kind: 'collectPen', plot: collectPlot }
   if (helper.carry.length > 0 && standCount(state.stand) < standCap(state.upgrades)) {
     return { kind: 'unloadStand', plot: null }
   }
+  const collectPlot = nextCollectPen(state, helper, index)
+  if (collectPlot && helper.carry.length < HELPER_CARRY) return { kind: 'collectPen', plot: collectPlot }
   const harvestPlot = nextHarvestPlot(state, helper, index)
   if (harvestPlot && helper.carry.length < HELPER_CARRY) return { kind: 'harvestPlot', plot: harvestPlot }
   return idleJob()
@@ -571,8 +578,39 @@ function helperTarget(state: FarmState, helper: HelperState): ActTarget | null {
   if (job.kind === 'harvestPlot' && job.plot) {
     const ripe = nearestRipeOnPlot(state, helper.x, helper.z, job.plot)
     if (ripe) return { x: ripe.x, z: ripe.z, arrive: TUNE.helperArrive, act: 'harvest' }
+    const wait = plotWaitPoint(state, job.plot)
+    if (wait) return { x: wait.x, z: wait.z, arrive: 0.55, act: 'harvest' }
   }
   return null
+}
+
+function plotHasHarvestWork(state: FarmState, plot: PlotId): boolean {
+  if (!state.plots[plot]?.unlocked) return false
+  return state.crops.some((crop) => crop.plot === plot && cropRipensSoon(crop))
+}
+
+function cropRipensSoon(crop: CropState): boolean {
+  if (crop.growth >= 1) return true
+  if (crop.growth <= 0) return false
+  return (1 - crop.growth) * GROW_SECONDS[crop.kind] <= 3.6
+}
+
+function plotClaimedByOther(state: FarmState, helper: HelperState, plot: PlotId): boolean {
+  return state.helpers.some((other) => other !== helper && other.job.kind === 'harvestPlot' && other.job.plot === plot)
+}
+
+function plotWaitPoint(state: FarmState, plot: PlotId): { x: number; z: number } | null {
+  let x = 0
+  let z = 0
+  let n = 0
+  for (const crop of state.crops) {
+    if (crop.plot !== plot) continue
+    x += crop.x
+    z += crop.z
+    n += 1
+  }
+  if (n === 0) return null
+  return { x: x / n, z: z / n }
 }
 
 function plotHasRipe(state: FarmState, plot: PlotId): boolean {
@@ -603,7 +641,9 @@ function animalPlots(state: FarmState): PlotId[] {
 }
 
 function nextHarvestPlot(state: FarmState, helper: HelperState, index: number): PlotId | null {
-  const plots = cropPlots(state).filter((plot) => plotHasRipe(state, plot))
+  const open = cropPlots(state).filter((plot) => plotHasHarvestWork(state, plot) && !plotClaimedByOther(state, helper, plot))
+  const ripePlots = open.filter((plot) => plotHasRipe(state, plot))
+  const plots = ripePlots.length > 0 ? ripePlots : open
   if (plots.length === 0) return null
   const start = index % plots.length
   const ordered = [...plots.slice(start), ...plots.slice(0, start)]
@@ -611,8 +651,9 @@ function nextHarvestPlot(state: FarmState, helper: HelperState, index: number): 
   let bestD = Infinity
   for (const plot of ordered) {
     const ripe = nearestRipeOnPlot(state, helper.x, helper.z, plot)
-    if (!ripe) continue
-    const dist = Math.hypot(ripe.x - helper.x, ripe.z - helper.z)
+    const spot = ripe ?? plotWaitPoint(state, plot)
+    if (!spot) continue
+    const dist = Math.hypot(spot.x - helper.x, spot.z - helper.z)
     if (dist < bestD) {
       bestD = dist
       best = plot
@@ -1080,12 +1121,11 @@ function coins(state: FarmState, events: SimEvent[], dt: number): void {
   }
 }
 
-function sweepStandCoins(state: FarmState, events: SimEvent[], allStand = false): void {
+function sweepStandCoins(state: FarmState, events: SimEvent[]): void {
   for (let i = state.coinsWorld.length - 1; i >= 0; i--) {
     const coin = state.coinsWorld[i]
     const nearStand = Math.hypot(coin.x - STAND_POINT.x, coin.z - STAND_POINT.z) <= TUNE.autoBankRadius
     const nearSpill = Math.hypot(coin.x - COIN_SPILL.x, coin.z - COIN_SPILL.z) <= TUNE.autoBankRadius
-    if (!allStand && !nearStand && !nearSpill) continue
     if (!nearStand && !nearSpill) continue
     state.coins += coin.value
     state.stats.earned += coin.value

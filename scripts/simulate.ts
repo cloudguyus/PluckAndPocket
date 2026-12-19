@@ -361,7 +361,11 @@ function helpersWork(): void {
   hand.x = FEEDERS.coop.x
   hand.z = FEEDERS.coop.z
   hand.cooldown = 0
-  steps(sim, 1)
+  hand.job = { kind: 'idle', plot: null }
+  for (let i = 0; i < 20; i++) {
+    for (const crop of sim.state.crops) crop.growth = 0
+    sim.tick(0.05, 0, 0)
+  }
   check(hen.feed >= 1 || hen.timer > 0 || hen.ready, 'the farmhand feeds the coop')
 }
 
@@ -806,6 +810,74 @@ function helpersCommitAndUnload(): void {
   walker.cooldown = 0
   for (let i = 0; i < 15 * 60; i++) stuck.tick(1 / 60, 0, 0)
   check(!cow.ready, 'committed farmhands still walk around the coop at 60 fps')
+
+  const row = new FarmSim()
+  row.state.coins = 1000
+  check(row.buy('farmhands'), 'row wait test hires a farmhand')
+  row.state.plots.coop.unlocked = true
+  const hay = row.state.crops.filter((crop) => crop.plot === 'home')
+  hay[0].growth = 1
+  hay[1].growth = 0.79
+  hay[2].growth = 0.47
+  hay[3].growth = 0.21
+  for (const crop of row.state.crops) {
+    if (crop.plot !== 'home') crop.growth = 0
+  }
+  for (const animal of row.state.animals) {
+    animal.feed = 0
+    animal.ready = false
+  }
+  const waiter = row.state.helpers[0]
+  if (!waiter) throw new Error('missing waiter')
+  waiter.x = hay[0].x
+  waiter.z = hay[0].z
+  waiter.carry = []
+  waiter.cooldown = 0
+  let leftForFeed = false
+  let harvested = 0
+  for (let i = 0; i < 8 * 60; i++) {
+    const before = hay.filter((crop) => crop.growth >= 1).length
+    row.tick(1 / 60, 0, 0)
+    const after = hay.filter((crop) => crop.growth >= 1).length
+    if (after < before) harvested += before - after
+    if (harvested > 0 && harvested < 4 && waiter.job.kind === 'feedPen') leftForFeed = true
+    if (harvested >= 4) break
+  }
+  check(harvested >= 4, 'a farmhand waits on the hay row until every patch is picked')
+  check(!leftForFeed, 'a farmhand does not abandon a growing hay row to feed')
+
+  const crew = new FarmSim()
+  openTheYard(crew, 3, 0)
+  for (const crop of crew.state.crops) crop.growth = crop.plot === 'home' || crop.plot === 'corn' || crop.plot === 'flowers' ? 1 : 0
+  crew.state.customerTimer = 30
+  let shared = 0
+  let frames = 0
+  let homeSweeps = 0
+  let homeFull = 0
+  let lastHomeClaim = ''
+  for (let i = 0; i < 16 * 60; i++) {
+    const homeRipeBefore = crew.state.crops.filter((crop) => crop.plot === 'home' && crop.growth >= 1).length
+    crew.tick(1 / 60, 0, 0)
+    for (const crop of crew.state.crops) {
+      if (crop.plot === 'home' || crop.plot === 'corn' || crop.plot === 'flowers') crop.growth = crop.growth >= 1 ? 1 : 0
+    }
+    const claims = crew.state.helpers.filter((helper) => helper.job.kind === 'harvestPlot' && helper.job.plot)
+    const plots = claims.map((helper) => helper.job.plot)
+    if (new Set(plots).size < plots.length) shared += 1
+    frames += 1
+    const homeClaim = claims.find((helper) => helper.job.plot === 'home')
+    if (homeClaim) lastHomeClaim = homeClaim.id
+    if (lastHomeClaim && !homeClaim && homeRipeBefore === 0) {
+      homeSweeps += 1
+      homeFull += 1
+      lastHomeClaim = ''
+    } else if (lastHomeClaim && !homeClaim) {
+      homeSweeps += 1
+      lastHomeClaim = ''
+    }
+  }
+  check(shared / frames < 0.05, 'three farmhands rarely share the same crop plot')
+  check(homeSweeps === 0 || homeFull === homeSweeps, 'a claimed hay row is finished before the farmhand leaves')
 }
 
 function standStorageScales(): void {
